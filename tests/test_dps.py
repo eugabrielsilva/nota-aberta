@@ -115,7 +115,7 @@ def _toma(**end):
 
 
 def _xml(tomador):
-    return dps.montar(producao=True, prestador=dps.Prestador("11222333000181", "2305803", "simples"), serie="1", numero=1,
+    return dps.montar(producao=True, prestador=dps.Prestador(CNPJ, "2305803", "simples"), serie="1", numero=1,
                       emitida_em=dt.datetime(2026, 11, 19, 12, tzinfo=dt.timezone.utc), competencia="2026-10-31",
                       codigo_servico="171001", descricao="Contrato", valor_centavos=100, tomador=tomador)[1]
 
@@ -237,3 +237,8 @@ def test_regime_especial_fora_da_enumeracao_do_xsd_recusa_a_dps():
     for codigo in ("7", "8", "10", ""):
         with pytest.raises(dps.DpsInvalida):
             _montar(prestador=dps.Prestador(cnpj=CNPJ, municipio_ibge="4205407", regime="mei", regime_especial=codigo))
+
+
+def test_tomador_com_o_cnpj_da_propria_empresa_e_recusado_antes_de_ir_ao_governo():
+    with pytest.raises(dps.DpsInvalida, match="própria empresa"):
+        _montar(tomador=dps.Tomador(P_SIMPLES.cnpj, "M D DE AZEVEDO", email=""))

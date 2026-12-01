@@ -2,7 +2,7 @@
   "nome": "nota-aberta",
   "tipo": "web",
   "molde": "sistema-web",
-  "descricao": "Nota Aberta: NFS-e nacional grátis com o certificado A1 do cliente (cifrado), calculadora oficial de CBS e IBS e DANFSe da Receita, painel, API e MCP; MIT.",
+  "descricao": "Nota Aberta: NFS-e nacional grátis com o certificado A1 do cliente (cifrado), calculadora oficial de CBS e IBS e DANFSe da Receita, painel, API e MCP; AGPL-3.0 ou licença comercial.",
   "titular": "genesis",
   "conectores": [],
   "host": "reforma.genesisinnovation.io",

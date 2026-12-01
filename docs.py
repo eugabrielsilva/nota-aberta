@@ -20,20 +20,42 @@ ROTAS = [
     ("POST", "/conta/empresas", ("Cadastra uma empresa: cnpj, razao, municipio_ibge, regime (simples, mei ou normal), "
                                  "inscricao_municipal e regime_especial (opcionais).")),
     ("PATCH", "/conta/empresas/{empresa_id}", "Edita inscricao_municipal e regime_especial da empresa."),
-    ("POST", "/conta/empresas/{empresa_id}/certificado", "Sobe o certificado A1: pfx_base64 e senha. Fica cifrado."),
+    ("POST", "/conta/empresas/pelo-certificado", ("Adiciona a empresa só pelo A1 (pfx_base64, senha; municipio_ibge e "
+     "regime opcionais): CNPJ e razão saem do certificado. Responde acao (criada, vinculada, ja_na_conta) e falta.")),
+    ("POST", "/conta/empresas/{empresa_id}/certificado", ("Sobe o certificado A1: pfx_base64 e senha. Fica cifrado. "
+     "A1 válido de outro CNPJ vai para a empresa dele (resposta com acao), nunca para esta.")),
     ("DELETE", "/conta/empresas/{empresa_id}/certificado", "Apaga o certificado do cofre."),
     ("POST", "/conta/empresas/{empresa_id}/notas/conferir", ("Confere a NFS-e sem emitir: devolve pronto, "
                                                               "faltando e perguntar. Não gasta cota nem fala com o governo.")),
-    ("POST", "/conta/empresas/{empresa_id}/notas", "Emite a NFS-e. Mesmo `ref` nunca gera segunda nota."),
-    ("GET", "/conta/empresas/{empresa_id}/notas", "Lista as NFS-e com status, chave, erros explicados e tributos."),
+    ("POST", "/conta/empresas/{empresa_id}/notas", ("Emite a NFS-e. Mesmo `ref` nunca gera segunda nota. `serie` (1 a 5 "
+     "dígitos, padrão 1) e `numero` (nDPS, 1 a 15 dígitos) são opcionais: sem eles, série 1 e o próximo número livre; "
+     "com `numero`, a DPS sai com aquele número (número já usado na série volta recusado, E0014) e o automático segue dali.")),
+    ("GET", "/conta/empresas/{empresa_id}/notas", ("Lista as NFS-e com status, chave, erros explicados e tributos. "
+     "Nota emitida traz pdf_url (link do DANFSe que abre sem login, vence em 7 dias) e pdf_url_vence.")),
     ("POST", "/conta/empresas/{empresa_id}/notas/{nota_id}/cancelar", "Cancela a NFS-e (evento 101101): motivo_codigo e motivo."),
     ("GET", "/conta/empresas/{empresa_id}/notas/{nota_id}/pdf", "PDF oficial da NFS-e (DANFSe da Receita)."),
+    ("GET", "/conta/empresas/{empresa_id}/notas/{nota_id}/pdf.json", ("O mesmo PDF em JSON: pdf_base64, arquivo, tamanho "
+     "e pdf_url.")),
+    ("GET", "/conta/pdf/{tipo}/{nota_id}?ate=...&ass=...", ("O PDF por link assinado (tipo nfse ou nfe), sem login: é o "
+     "pdf_url das listas. Assinatura errada, de outra nota ou vencida dá 403; nunca devolve o XML.")),
+    ("GET", "/conta/empresas/{empresa_id}/notas/{nota_id}/dps", "XML da DPS assinada como foi ao governo (também da recusada)."),
+    ("POST", "/conta/chaves", "Cria chave de API: nome e, opcional, empresa_id (chave que só vale para aquela loja)."),
+    ("PUT", "/conta/webhook", "Cadastra o webhook (url https pública). Devolve o segredo da assinatura uma vez."),
+    ("GET", "/conta/webhook", "Webhook cadastrado e as últimas entregas (sem o segredo)."),
+    ("POST", "/conta/webhook/teste", "Envia agora um evento de teste e diz se o seu sistema respondeu 2xx."),
+    ("DELETE", "/conta/webhook", "Apaga o webhook."),
     ("GET", "/conta/empresas/{empresa_id}/nfe/cadastro", "Cadastro da empresa para NF-e de produto (IE, endereço)."),
     ("PUT", "/conta/empresas/{empresa_id}/nfe/cadastro", "Grava o cadastro de NF-e."),
+    ("POST", "/conta/empresas/{empresa_id}/nfe/buscar-ie", ("Busca a inscrição estadual na SEFAZ da UF (Consulta Cadastro, "
+     "com o A1 da empresa) e grava se houver exatamente uma IE habilitada.")),
     ("POST", "/conta/empresas/{empresa_id}/nfe", "Emite a NF-e (modelo 55) de produto, Simples Nacional ou MEI."),
-    ("GET", "/conta/empresas/{empresa_id}/nfe", "Lista as NF-e."),
+    ("POST", "/conta/empresas/{empresa_id}/nfe/entrada-estorno", ("NF-e de entrada própria que anula uma NF-e de saída "
+     "autorizada fora do prazo de cancelamento: chave_referenciada, cfop (1xxx/2xxx, do contador), natureza, ambiente, "
+     "finalidade (1 ou 4); em producao, confirmar=true.")),
+    ("GET", "/conta/empresas/{empresa_id}/nfe", "Lista as NF-e. Nota emitida traz pdf_url (DANFE sem login, 7 dias)."),
     ("GET", "/conta/empresas/{empresa_id}/nfe/{chave}/xml", "XML autorizado da NF-e."),
     ("GET", "/conta/empresas/{empresa_id}/nfe/{chave}/pdf", "DANFE em PDF."),
+    ("GET", "/conta/empresas/{empresa_id}/nfe/{chave}/pdf.json", "O DANFE em JSON: pdf_base64, arquivo, tamanho e pdf_url."),
 ]
 
 CALCULADORA = [
@@ -93,8 +115,16 @@ def markdown(base: str) -> str:
     linhas += ["", "## API REST (conta)", "", ("Autenticação: `Authorization: Bearer na_...`. Erro: "
                "`{\"erro\": {\"codigo\": ..., \"mensagem\": ...}}`. Nota recusada traz `erros` com `mensagem` e `dica`."), ""]
     linhas += [f"- `{m} {c}`: {d}" for m, c, d in ROTAS]
+    linhas += ["", "## Webhook", "",
+               ("POST JSON {id, evento, criado, dados: {empresa_id, nota}} quando a nota chega a situação final "
+               "(nfse.emitida|recusada|cancelada, nfe.emitida|recusada|denegada|cancelada, teste). Assinatura: "
+               "`X-Nota-Assinatura: sha256=HMAC-SHA256(segredo, X-Nota-Timestamp + \".\" + corpo)`. Responda 2xx; "
+               "novas tentativas em 30 s e 5 min."), "",
+               ("Plataforma com várias lojas: uma empresa por loja e `POST /conta/chaves` com `empresa_id` para a chave "
+               "da loja (só vale para ela).")]
     linhas += ["", "## Calculadora (motor oficial, sem chave)", ""]
     linhas += [f"- `{m} {c}`: {d}" for m, c, d in CALCULADORA]
+    linhas += ["", "## Licença e preços", ""] + [f"- {t}" for t in mcp.LICENCA_LINHAS]
     return "\n".join(linhas) + "\n"
 
 
@@ -157,6 +187,10 @@ def pagina(base: str) -> str:
   <p>Endereço: <code>{e(base)}/mcp</code>. Transporte <em>Streamable HTTP</em>: o agente faz <strong>POST</strong> com
   JSON-RPC 2.0. Abrir o endereço no navegador traz você para esta página; isso é normal.</p>
   <p>As ferramentas de cálculo funcionam sem chave; as de conta (emitir, listar, cancelar) pedem a chave.</p>
+  <h3 id="conector">Claude.ai e ChatGPT (conector por endereço)</h3>
+  <p>Os dois só aceitam conector por endereço sem cabeçalho, então a chave vai no próprio endereço:
+  <code>{e(base)}/mcp/na_SUA_CHAVE</code>. No painel, "Usar no Claude ou no ChatGPT" gera o endereço pronto. Quem tiver o
+  endereço usa a sua conta: revogar a chave desliga o conector.</p>
   <h3>Claude Code</h3>
   <pre><code>claude mcp add --transport http nota-aberta {e(base)}/mcp \\
   --header "Authorization: Bearer na_SUA_CHAVE"</code></pre>
@@ -183,12 +217,33 @@ def pagina(base: str) -> str:
   <h3>Rotas</h3>
   <div class="rolar">{tabela(ROTAS)}</div>
 
+  <h2 id="webhook">Webhook</h2>
+  <p>Cadastre um endereço <code>https://</code> público (<code>PUT /conta/webhook</code> ou no painel). Quando uma nota
+  chega a uma situação final, fazemos um <strong>POST</strong> com JSON:</p>
+  <pre><code>{{"id": "evt_...", "evento": "nfse.emitida", "criado": "2026-11-22T14:00:00+00:00",
+ "dados": {{"empresa_id": "emp_...", "nota": {{ ...a mesma nota da API... }}}}}}</code></pre>
+  <p>Eventos: <code>nfse.emitida</code>, <code>nfse.recusada</code>, <code>nfse.cancelada</code>, <code>nfe.emitida</code>,
+  <code>nfe.recusada</code>, <code>nfe.denegada</code>, <code>nfe.cancelada</code> e <code>teste</code>. Responda 2xx; senão
+  tentamos de novo depois de 30 s e de 5 min. Redirecionamento não é seguido.</p>
+  <h3>Conferir a assinatura</h3>
+  <p>Cabeçalhos <code>X-Nota-Timestamp</code> e <code>X-Nota-Assinatura: sha256=&lt;hex&gt;</code>, onde o hex é
+  HMAC-SHA256 do segredo sobre <code>timestamp + "." + corpo</code>:</p>
+  <pre><code>import hashlib, hmac
+esperado = "sha256=" + hmac.new(SEGREDO.encode(), ts.encode() + b"." + corpo, hashlib.sha256).hexdigest()
+assert hmac.compare_digest(esperado, assinatura)</code></pre>
+  <h3>Plataforma com várias lojas</h3>
+  <p>Cadastre cada loja como empresa da sua conta e crie uma chave por loja (<code>POST /conta/chaves</code> com
+  <code>empresa_id</code>): ela só enxerga e emite por aquela empresa e não cria empresa, chave nem webhook.</p>
+
   <h2 id="calculadora">Calculadora da Reforma (sem chave)</h2>
   <p>O motor oficial da Receita Federal (MIT), sem alteração, atrás de um teto de pedidos por IP.</p>
   <div class="rolar">{tabela(CALCULADORA)}</div>
 
+  <h2 id="licenca">Licença e preços</h2>
+  {"".join(f"<p>{e(t)}</p>" for t in mcp.LICENCA_LINHAS)}
+
   <p class="rodape-docs">Esta página é gerada do código do servidor: a lista de ferramentas é a mesma que o MCP expõe.
-  Código aberto (MIT) da <a href="https://genesisinnovation.io">Genesis Innovation</a>.</p>
+  Código aberto (AGPL-3.0) da <a href="https://genesisinnovation.io">Genesis Innovation</a>.</p>
 </main>
 </body>
 </html>

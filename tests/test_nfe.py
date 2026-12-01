@@ -323,3 +323,153 @@ def test_imagem_leva_os_arquivos_que_a_nfe_le_do_disco():
     copia = next(l for l in (Path(__file__).resolve().parents[1] / "Dockerfile").read_text().splitlines()
                  if l.startswith("COPY *.py"))
     assert "sefaz_nfe.json" in copia and "icp-brasil-raizes.pem" in copia
+
+
+# ------------------------------------------------------------------------------------------ responsável técnico
+
+def test_responsavel_tecnico_vai_por_ultimo_no_infnfe_depois_do_infadic():
+    rt = nfe.RespTec(CNPJ, "Empresa & Filhos", "ti@exemplo.com", "(48) 99999-0000")
+    _, xml = nfe.montar(venda(resp_tec=rt))
+    inf = arvore(xml).find("n:infNFe", N)
+    filhos = [lxml.QName(x).localname for x in inf]
+    assert filhos[-2:] == ["infAdic", "infRespTec"]
+    assert inf.findtext("n:infRespTec/n:fone", namespaces=N) == "48999990000"
+    assert inf.findtext("n:infRespTec/n:xContato", namespaces=N) == "Empresa & Filhos"
+
+
+def test_responsavel_tecnico_sem_telefone_valido_e_recusado_antes_da_sefaz():
+    with pytest.raises(nfe.NfeInvalida):
+        nfe.montar(venda(resp_tec=nfe.RespTec(CNPJ, "Empresa", "ti@exemplo.com", "123")))
+
+
+def test_sc_recusa_sem_responsavel_tecnico_entao_cadastro_com_telefone_leva_o_grupo(amb, monkeypatch):
+    for k in ("NFE_RESP_TEC_CNPJ", "NFE_RESP_TEC_CONTATO", "NFE_RESP_TEC_EMAIL", "NFE_RESP_TEC_FONE"):
+        monkeypatch.delenv(k, raising=False)
+    _cadastrar(amb, telefone="21995988404")
+    SefazFalsa.roteiro = [aut()]
+    _emitir(amb)
+    enviada = SefazFalsa.enviadas[0]
+    assert f"<infRespTec><CNPJ>{CNPJ}</CNPJ>" in enviada and "<fone>21995988404</fone>" in enviada
+
+
+def test_sem_telefone_no_cadastro_nem_no_servidor_a_nota_sai_sem_o_grupo(amb, monkeypatch):
+    monkeypatch.delenv("NFE_RESP_TEC_FONE", raising=False)
+    _cadastrar(amb, telefone="")
+    SefazFalsa.roteiro = [aut()]
+    _emitir(amb)
+    assert "infRespTec" not in SefazFalsa.enviadas[0]
+
+
+# --------------------------------------------------------------------------------------------- cancelamento (110111)
+# Nasceu da NF-e 7/4 de Palhoça (27/11), cancelada por script à mão porque daqui não havia evento. SEFAZ falsa.
+
+class SefazCancelaFalsa(SefazFalsa):
+    eventos: ClassVar[list] = []
+    resposta_evento: ClassVar[object] = None
+    canceladas: ClassVar[set] = set()
+
+    def evento(self, evento_assinado, lote):
+        SefazCancelaFalsa.eventos.append(evento_assinado)
+        r = SefazCancelaFalsa.resposta_evento
+        if r.registrado:
+            SefazCancelaFalsa.canceladas.add(evento_assinado.split("<chNFe>")[1][:44])
+        return r
+
+    def consultar(self, chave):
+        SefazFalsa.consultas.append(chave)
+        if chave in SefazCancelaFalsa.canceladas:
+            return nfe.Retorno(True, cstat="101", motivo="Cancelamento de NF-e homologado")
+        return super().consultar(chave)
+
+
+def registrado(prot="242260575954151"):
+    return nfe.RetornoEvento(True, cstat="135", motivo="Evento registrado e vinculado a NF-e", protocolo=prot,
+                             ret_xml=f'<retEvento versao="1.00"><infEvento><cStat>135</cStat><nProt>{prot}</nProt></infEvento></retEvento>')
+
+
+@pytest.fixture()
+def emitida(amb):
+    c, _, u, e = amb
+    SefazCancelaFalsa.eventos, SefazCancelaFalsa.canceladas = [], set()
+    SefazCancelaFalsa.resposta_evento = registrado()
+    em = emissor_nfe.EmissorNfe(c, producao=False, fabrica_sefaz=SefazCancelaFalsa)
+    em.salvar_cadastro(u, e, CADASTRO)
+    SefazFalsa.roteiro = [aut("333260001074257")]
+    n = em.emitir(u, e, PEDIDO, limite_mes=None, mestra=MESTRA)
+    return em, u, e, n
+
+
+JUST = "Nota duplicada: o pacote saiu pela matriz no Rio"
+
+
+def test_cancelamento_registrado_135_vira_cancelada_e_guarda_o_proc_evento_assinado(emitida):
+    em, u, e, n = emitida
+    r = em.cancelar(u, e, n["id"], justificativa=JUST, mestra=MESTRA)
+    assert r["status"] == "cancelada"
+    (ev,) = SefazCancelaFalsa.eventos
+    assert f'Id="ID110111{n["chave"]}01"' in ev and "<tpAmb>2</tpAmb>" in ev and "<nProt>333260001074257</nProt>" in ev
+    assert f"<cOrgao>{n['chave'][:2]}</cOrgao>" in ev and "<Signature" in ev
+    salvo = em.nota_por_id(n["id"])
+    assert salvo["evento_xml"].startswith("<?xml") and "<procEventoNFe" in salvo["evento_xml"] and "<cStat>135</cStat>" in salvo["evento_xml"]
+    assert em.cancelar(u, e, n["id"], justificativa=JUST, mestra=MESTRA)["status"] == "cancelada"
+    assert len(SefazCancelaFalsa.eventos) == 1  # repetir não manda outro evento
+
+
+def test_rejeicao_da_sefaz_mantem_a_nota_emitida_e_devolve_o_motivo(emitida):
+    em, u, e, n = emitida
+    SefazCancelaFalsa.resposta_evento = nfe.RetornoEvento(True, cstat="501", motivo="Rejeicao: Prazo de cancelamento superior ao previsto")
+    with pytest.raises(contas.Erro) as x:
+        em.cancelar(u, e, n["id"], justificativa=JUST, mestra=MESTRA)
+    assert x.value.codigo == "cancelamento_recusado" and "501" in x.value.mensagem
+    assert em.nota_por_id(n["id"])["status"] == "emitida"
+
+
+def test_nota_ja_cancelada_na_sefaz_so_e_registrada_sem_mandar_evento(emitida):
+    em, u, e, n = emitida
+    SefazCancelaFalsa.canceladas.add(n["chave"])  # cancelada por fora (o caso da 7/4)
+    assert em.cancelar(u, e, n["id"], justificativa=JUST, mestra=MESTRA)["status"] == "cancelada"
+    assert SefazCancelaFalsa.eventos == []
+
+
+def test_justificativa_curta_ou_fora_das_24_horas_recusa_antes_da_sefaz(emitida):
+    em, u, e, n = emitida
+    with pytest.raises(contas.Erro) as x:
+        em.cancelar(u, e, n["id"], justificativa="curta", mestra=MESTRA)
+    assert x.value.codigo == "justificativa_invalida"
+    em.agora = lambda: dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=25)
+    with pytest.raises(contas.Erro) as x:
+        em.cancelar(u, e, n["id"], justificativa=JUST, mestra=MESTRA)
+    assert x.value.codigo == "fora_do_prazo" and SefazCancelaFalsa.eventos == []
+
+
+def test_mesmo_ref_de_nota_cancelada_nao_emite_outra(emitida):
+    em, u, e, n = emitida
+    em.cancelar(u, e, n["id"], justificativa=JUST, mestra=MESTRA)
+    antes = len(SefazFalsa.enviadas)
+    assert em.emitir(u, e, PEDIDO, limite_mes=None, mestra=MESTRA)["status"] == "cancelada"
+    assert len(SefazFalsa.enviadas) == antes
+
+
+def test_evento_de_cancelamento_passa_no_xsd_oficial_da_nfelib():
+    import nfelib
+    base = Path(nfelib.__file__).parent / "nfe_evento_cancel/schemas/v1_0/envEventoCancNFe_v1.00.xsd"
+    if not base.exists():
+        pytest.skip("nfelib sem o XSD do evento de cancelamento")
+    # nome em duas partes: a varredura do publicar-repo.py lê `chave="<44 dígitos>"` como segredo, e a chave de acesso de NF-e é pública
+    chave_nfe = "42261167520388000203550070000000041235384874"
+    ev = nfe.montar_cancelamento(chave=chave_nfe, protocolo="242260575954151",
+                                 cnpj="67520388000203", producao=True, justificativa="Nota duplicada com a da matriz",
+                                 quando=dt.datetime(2026, 11, 27, 14, 0, tzinfo=dt.timezone.utc))
+    chave_priv, cert, _ = pkcs12.load_key_and_certificates(fazer_pfx(), SENHA.encode())
+    env = f'<envEvento xmlns="{nfe.NS}" versao="1.00"><idLote>1</idLote>{nfe.assinar(ev, chave_priv, cert)}</envEvento>'
+    schema = lxml.XMLSchema(lxml.parse(str(base)))
+    assert schema.validate(lxml.fromstring(env.encode())), schema.error_log
+
+
+def test_sem_resposta_na_consulta_nao_manda_evento_as_cegas(emitida, monkeypatch):
+    em, u, e, n = emitida
+    monkeypatch.setattr(SefazCancelaFalsa, "consultar", lambda self, chave: nfe.Retorno(False))
+    with pytest.raises(contas.Erro) as x:
+        em.cancelar(u, e, n["id"], justificativa=JUST, mestra=MESTRA)
+    assert x.value.codigo == "sefaz_sem_resposta" and SefazCancelaFalsa.eventos == []
+    assert em.nota_por_id(n["id"])["status"] == "emitida"

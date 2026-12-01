@@ -11,12 +11,27 @@ from collections.abc import Callable
 
 VERSOES = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_LOTE = 10
+# Fonte única da licença e dos preços para agentes (MCP, /docs e /llms.txt). A régua comercial é PROPOSTA de 01/12/2026,
+# ancorada nos preços da casa (suporte R$ 100 da Nota Aberta, parceiro do fabweb, CTO como serviço) com deflator de 50% (ordem do Thiago, 01/12: o custo de software cai a zero): o contrato fecha o valor.
+LICENCA_LINHAS = (
+    "Código: AGPL-3.0-only ou licença comercial (desde 27/11/2026; versões até essa data seguem MIT). Usar o serviço "
+    "hospedado é grátis e não exige licença. Hospedar a Nota Aberta ou um derivado como serviço para terceiros obriga a abrir "
+    "o código completo sob a AGPL; embutir em produto fechado, oferecer SaaS sem abrir o código ou revender com outra "
+    "marca exige licença comercial.",
+    "Referência de preço (contrato fecha o valor): licença comercial R$ 150/mês por produto; com a marca do cliente "
+    "(white-label) R$ 290/mês; ou pagamento único de R$ 750. Suporte no WhatsApp R$ 100/mês; suporte com SLA R$ 150/mês; "
+    "implantação de R$ 1.000 a R$ 5.000 conforme o escopo. 7 dias de garantia.",
+    "Contratar: comercial@genesisinnovation.io (licença comercial e sob medida) ou o link de suporte "
+    "https://pagar.genesisinnovation.io/p/9vsw2gjw . Texto completo: LICENCA.md no repositório.",
+)
+
 INSTRUCOES = (
     "Calcula CBS, IBS (estadual e municipal) e Imposto Seletivo da Reforma Tributária (LC 214/2025) com o motor "
     "oficial que a Receita Federal publicou em MIT (Portaria Cotec 342/2026), sem alteração. Fluxo comum: "
     "tabelas_cbs_ibs(data) para escolher CST e cClassTrib, aliquotas_referencia(data, uf, municipio), depois "
     "calcular_cbs_ibs(operacao). Até 31/12/2026 não informe aliquotasNominais (o motor recusa com REG-036); a partir "
-    "de 2027 elas são obrigatórias. Resultado informativo, sem efeito vinculante."
+    "de 2027 elas são obrigatórias. Resultado informativo, sem efeito vinculante. "
+    + " ".join(LICENCA_LINHAS)
 )
 
 DATA = {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$", "description": "AAAA-MM-DD"}
@@ -63,7 +78,8 @@ CONTA_FERRAMENTAS = [
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "editar_empresa",
      "description": "Muda a inscrição municipal (IM do prestador na NFS-e, 1 a 15 letras ou dígitos; vazio apaga) e o "
-                    "regime especial de tributação do ISS (regEspTrib) da empresa. Só esses dois campos; omitido = não muda.",
+                    "regime especial de tributação do ISS (regEspTrib) da empresa e o Simples híbrido (ibscbs_regular). Só esses "
+                    "campos; omitido = não muda.",
      "inputSchema": {"type": "object", "required": ["empresa_id"],
                      "properties": {"empresa_id": {"type": "string"},
                                     "inscricao_municipal": {"type": "string"},
@@ -71,7 +87,10 @@ CONTA_FERRAMENTAS = [
                                                         "description": "0 nenhum, 1 ato cooperado (cooperativa), 2 estimativa, "
                                                                        "3 microempresa municipal, 4 notário ou registrador, "
                                                                        "5 profissional autônomo, 6 sociedade de profissionais, "
-                                                                       "9 outros"}}},
+                                                                       "9 outros"},
+                                    "ibscbs_regular": {"type": "boolean",
+                                                       "description": "Simples híbrido: ME/EPP do Simples que recolhe CBS e "
+                                                                      "IBS pelo regime regular; toda NFS-e passa a exigir NBS"}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
     {"name": "conferir_nfse",
      "description": "Confere uma NFS-e ANTES de emitir, sem gastar cota e sem falar com o governo: devolve `pronto`, "
@@ -85,7 +104,8 @@ CONTA_FERRAMENTAS = [
                     "Use `ref` (seu id do pedido): "
                     "repetir o mesmo ref nunca gera segunda nota. Status: emitida, recusada (com erros do governo; não "
                     "gasta cota) ou desconhecida (sem resposta do governo; chame de novo com o mesmo ref, que ele consulta "
-                    "antes de reenviar). `ambiente`: teste (padrão, sem valor fiscal) ou producao (nota com valor fiscal).",
+                    "antes de reenviar). `ambiente`: teste (padrão, sem valor fiscal) ou producao (nota com valor fiscal). "
+                    "Nota emitida volta com `pdf_url`: o DANFSe oficial, abre sem login, vence em 7 dias.",
      "inputSchema": {"type": "object", "required": ["empresa_id", "codigo_servico", "descricao", "valor"],
                      "properties": {"empresa_id": {"type": "string"},
                                     "codigo_servico": {"type": "string", "description": "cTribNac, 6 dígitos, ex.: 010101"},
@@ -95,6 +115,11 @@ CONTA_FERRAMENTAS = [
                                     "valor": {"type": "string", "description": "em reais, ex.: 1500.00"},
                                     "competencia": {"type": "string", "description": "AAAA-MM-DD; padrão: hoje"},
                                     "ref": {"type": "string"},
+                                    "serie": {"type": "string", "description": "série da DPS, 1 a 5 dígitos (padrão 1). Cada "
+                                              "série tem a sua numeração automática."},
+                                    "numero": {"type": "string", "description": "número da DPS (nDPS), 1 a 15 dígitos, para "
+                                               "continuar a numeração de outro emissor. Omita para o próximo livre da série. "
+                                               "Número já usado na série é recusado (E0014), nunca trocado por outro."},
                                     "ambiente": {"type": "string", "enum": ["teste", "producao"],
                                                  "description": "teste (padrão, sem valor fiscal) ou producao (valor fiscal)"},
                                     "ibscbs": {"description": "false = sem o grupo IBS/CBS; ou objeto {cst, cclass_trib, "
@@ -130,6 +155,26 @@ CONTA_FERRAMENTAS = [
                                     "motivo_codigo": {"type": "string", "enum": ["1", "2", "9"]},
                                     "motivo": {"type": "string"}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True}},
+    {"name": "cancelar_nfe",
+     "description": "Cancela uma NF-e de produto autorizada (evento 110111 na SEFAZ da UF, no ambiente em que ela saiu), só até "
+                    "24 h da autorização; justificativa com 15 caracteres ou mais. Nota já cancelada na SEFAZ é só registrada. "
+                    "Precisa de confirmar=true. Não tem volta.",
+     "inputSchema": {"type": "object", "required": ["empresa_id", "nota_id", "justificativa", "confirmar"],
+                     "properties": {"empresa_id": {"type": "string"}, "nota_id": {"type": "string"},
+                                    "justificativa": {"type": "string"}, "confirmar": {"type": "boolean"}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": True}},
+    {"name": "emitir_nfe_entrada_estorno",
+     "description": "Anula uma NF-e de SAÍDA autorizada desta empresa que passou das 24 h do cancelamento: emite uma NF-e "
+                    "de ENTRADA própria (tpNF 0) com a chave dela em NFref e os mesmos itens, quantidades, valores, frete "
+                    "e destinatário. CFOP (de entrada: 1xxx dentro da UF, 2xxx fora) e natureza são do contador. "
+                    "finalidade 1 (normal, padrão) ou 4 (devolução). Uma anulação por chave e ambiente (repetir devolve a "
+                    "mesma). Em producao precisa de confirmar=true.",
+     "inputSchema": {"type": "object", "required": ["empresa_id", "chave_referenciada", "cfop", "natureza"],
+                     "properties": {"empresa_id": {"type": "string"}, "chave_referenciada": {"type": "string"},
+                                    "cfop": {"type": "string"}, "natureza": {"type": "string"},
+                                    "ambiente": {"type": "string", "enum": ["homologacao", "teste", "producao"]},
+                                    "finalidade": {"type": "string", "enum": ["1", "4"]}, "confirmar": {"type": "boolean"}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}},
     {"name": "cadastro_nfe",
      "description": "Cadastro da NF-e de produto de uma empresa: ver (sem `dados`) ou salvar (com `dados`: ie, logradouro, "
                     "numero, complemento, bairro, cep, municipio, telefone, fantasia, serie_teste, serie_producao, "
@@ -142,7 +187,8 @@ CONTA_FERRAMENTAS = [
      "description": "Emite uma NF-e de produto (modelo 55) pela SEFAZ da UF da empresa, para Simples Nacional e MEI. "
                     "`ref` evita nota dupla. Status: emitida, recusada (erro da SEFAZ; não gasta número nem cota), "
                     "denegada ou desconhecida (sem resposta; chame de novo com o mesmo ref, que ele consulta a chave antes). "
-                    "`ambiente`: teste (padrão, homologação, sem valor fiscal) ou producao.",
+                    "`ambiente`: teste (padrão, homologação, sem valor fiscal) ou producao. Nota emitida volta com `pdf_url` "
+                    "(DANFE, sem login, 7 dias).",
      "inputSchema": {"type": "object", "required": ["empresa_id", "destinatario", "itens"],
                      "properties": {"empresa_id": {"type": "string"}, "ref": {"type": "string"},
                                     "ambiente": {"type": "string", "enum": ["teste", "producao"]},
@@ -159,12 +205,28 @@ CONTA_FERRAMENTAS = [
                                     "natureza": {"type": "string"}, "informacoes": {"type": "string"}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True}},
     {"name": "listar_nfe",
-     "description": "Últimas NF-e de produto da empresa, com status, série, número, chave e protocolo.",
+     "description": "Últimas NF-e de produto da empresa, com status, série, número, chave e protocolo. Cada nota emitida "
+                    "traz `pdf_url`: link do DANFE que abre sem login e vence em 7 dias (`pdf_url_vence`, unix).",
      "inputSchema": {"type": "object", "required": ["empresa_id"], "properties": {"empresa_id": {"type": "string"}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "listar_notas",
-     "description": "Últimas notas da empresa, com status, chave de acesso e erros.",
+     "description": "Últimas NFS-e da empresa, com status, chave de acesso e erros. Cada nota emitida traz `pdf_url`: "
+                    "link do DANFSe oficial (PDF da Receita) que abre sem login e vence em 7 dias (`pdf_url_vence`, unix); "
+                    "chame de novo para um link novo. Nota não emitida vem com `pdf_url: null`.",
      "inputSchema": {"type": "object", "required": ["empresa_id"], "properties": {"empresa_id": {"type": "string"}}},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "baixar_pdf_nfse",
+     "description": "O DANFSe (PDF oficial da NFS-e, gerado pelo DANFSe Service da Receita) de uma nota emitida, em base64 "
+                    "(`pdf_base64`), com `arquivo`, `tamanho` e também o `pdf_url`. Use quando precisar do arquivo em si; "
+                    "para só passar o link, `listar_notas` já traz o `pdf_url`.",
+     "inputSchema": {"type": "object", "required": ["empresa_id", "nota_id"],
+                     "properties": {"empresa_id": {"type": "string"}, "nota_id": {"type": "string"}}},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "baixar_pdf_nfe",
+     "description": "O DANFE (PDF da NF-e de produto) de uma nota autorizada, em base64 (`pdf_base64`), com `arquivo`, "
+                    "`tamanho` e o `pdf_url`.",
+     "inputSchema": {"type": "object", "required": ["empresa_id", "nota_id"],
+                     "properties": {"empresa_id": {"type": "string"}, "nota_id": {"type": "string"}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
 ]
 _POR_NOME = {f["name"]: f for f in CONTA_FERRAMENTAS}
@@ -207,7 +269,7 @@ def executar_conta(nome: str, args: dict, conta) -> object:
             dados = {"empresas": dados["empresas"], "plano": dados["plano"], "producao": dados["producao"]}
     elif nome == "editar_empresa":
         status, dados = conta("PATCH", f"/conta/empresas/{eid}",
-                              {k: args[k] for k in ("inscricao_municipal", "regime_especial") if k in args})
+                              {k: args[k] for k in ("inscricao_municipal", "regime_especial", "ibscbs_regular") if k in args})
     elif nome == "conferir_nfse":
         status, dados = conta("POST", f"/conta/empresas/{eid}/notas/conferir", {k: v for k, v in args.items() if k != "empresa_id"})
     elif nome == "emitir_nfse":
@@ -222,10 +284,22 @@ def executar_conta(nome: str, args: dict, conta) -> object:
                          else conta("GET", f"/conta/empresas/{eid}/nfe/cadastro", None))
     elif nome == "emitir_nfe":
         status, dados = conta("POST", f"/conta/empresas/{eid}/nfe", {k: v for k, v in args.items() if k != "empresa_id"})
+    elif nome == "emitir_nfe_entrada_estorno":
+        status, dados = conta("POST", f"/conta/empresas/{eid}/nfe/entrada-estorno",
+                              {k: v for k, v in args.items() if k != "empresa_id"})
+    elif nome == "cancelar_nfe":
+        status, dados = conta("POST", f"/conta/empresas/{eid}/nfe/{args.get('nota_id', '')}/cancelar",
+                              {"justificativa": str(args.get("justificativa", "")), "confirmar": args.get("confirmar") is True})
     elif nome == "listar_nfe":
         status, dados = conta("GET", f"/conta/empresas/{eid}/nfe", None)
     elif nome == "listar_notas":
         status, dados = conta("GET", f"/conta/empresas/{eid}/notas", None)
+    elif nome in ("baixar_pdf_nfse", "baixar_pdf_nfe"):
+        nid = str(args.get("nota_id", ""))
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", nid):
+            raise ErroFerramenta("nota_id inválido")
+        trecho = "notas" if nome == "baixar_pdf_nfse" else "nfe"
+        status, dados = conta("GET", f"/conta/empresas/{eid}/{trecho}/{nid}/pdf.json", None)
     else:
         raise ErroFerramenta(f"ferramenta {nome!r} não existe")
     if status >= 400:

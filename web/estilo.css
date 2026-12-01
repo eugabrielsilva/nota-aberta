@@ -49,6 +49,17 @@ button:disabled { opacity: .6; cursor: progress; }
 .rtc p { margin: 0 0 6px; }
 .rtc-titulo { font-size: .9rem; }
 .rtc-previa { font-variant-numeric: tabular-nums; }
+.rtc-hibrido { font-size: .9rem; }
+.conversa { display: flex; flex-direction: column; gap: 8px; max-height: 420px; overflow-y: auto; margin: 8px 0 12px; }
+.conversa .msg { padding: 10px 12px; border-radius: 12px; max-width: 85%; white-space: pre-wrap; line-height: 1.45; }
+.conversa .pessoa { align-self: flex-end; background: var(--marca-claro); }
+.conversa .james { align-self: flex-start; border: 1px solid var(--borda); }
+.conversa .acao { align-self: flex-start; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  border: 1px dashed var(--marca); border-radius: 12px; padding: 8px 12px; }
+#f-contador input[name=texto] { flex: 1 1 240px; }
+.abas-nota { display: flex; gap: 8px; margin: 0 0 12px; flex-wrap: wrap; }
+.abas-nota button { background: transparent; color: inherit; border: 1px solid var(--borda); }
+.abas-nota button[aria-selected="true"] { background: var(--marca); color: #fff; border-color: var(--marca); }
 .opcao-linha { flex-direction: row; align-items: center; gap: 8px; font-size: .9rem; cursor: pointer; align-self: end; padding-bottom: 10px; }
 .opcao-linha input { width: auto; flex: none; margin: 0; padding: 0; min-height: 0; accent-color: var(--marca); }
 .rtc .opcao-linha { padding-bottom: 0; }

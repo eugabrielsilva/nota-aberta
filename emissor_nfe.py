@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
 import secrets
+import sys
 from decimal import Decimal
 
 from cryptography.hazmat.primitives.serialization import pkcs12
@@ -35,6 +37,9 @@ create table if not exists nfe_notas (
   protocolo text not null default '', erros text not null default '[]', mes text not null, criada text not null,
   atualizada text not null, unique (empresa_id, ref));
 """
+# O procEventoNFe do cancelamento (27/11): coluna acrescentada em banco que já existe (o sqlite não tem "add column if
+# not exists"; `_migrar` confere antes). Volta: a coluna fica vazia e nada a lê fora do cancelamento.
+COLUNAS_NOVAS = {"evento_xml": "text not null default ''"}
 CADASTRO = ("ie", "fantasia", "logradouro", "numero", "complemento", "bairro", "cep", "municipio", "uf", "telefone",
             "serie_teste", "serie_producao")
 NAO_CONSTA = "217"
@@ -55,6 +60,10 @@ class EmissorNfe:
         self.c, self.producao, self.fabrica_sefaz = contas, producao, fabrica_sefaz
         self.agora = agora or (lambda: dt.datetime.now(dt.timezone.utc))
         self.c.bd.executescript(ESQUEMA)
+        tem = {r[1] for r in self.c.bd.execute("pragma table_info(nfe_notas)").fetchall()}
+        for col, tipo in COLUNAS_NOVAS.items():
+            if col not in tem:
+                self.c.bd.execute(f"alter table nfe_notas add column {col} {tipo}")
 
     # ------------------------------------------------------------------ cadastro fiscal
 
@@ -97,6 +106,50 @@ class EmissorNfe:
                                       d.get(chave))
         return self.cadastro(usuario_id, empresa_id)
 
+    def buscar_ie(self, usuario_id: str, empresa_id: str, mestra: bytes) -> dict:
+        """Inscrição estadual pela Consulta Cadastro da SEFAZ da UF da empresa, com o A1 dela (Thiago, 24/11: o dono não
+        digita IE). Grava só quando a SEFAZ devolve EXATAMENTE uma IE habilitada (cSit 1) deste CNPJ nesta UF; nos outros
+        casos não grava nada e diz por quê. IE já preenchida não é trocada. O endereço que a SEFAZ devolve completa só os
+        campos vazios do cadastro, e só se o município bater com o da empresa. Certificado e senha não saem daqui."""
+        emp = self.c.empresa(usuario_id, empresa_id)
+        uf = nfe.UF_DO_CUF.get(str(emp["municipio_ibge"])[:2], "")
+        linha = self.c.bd.execute("select dados from nfe_cadastro where empresa_id = ?", (empresa_id,)).fetchone()
+        dados = json.loads(linha[0]) if linha else {}
+        base = {"uf": uf, "cnpj": emp["cnpj"]}
+        if dados.get("ie"):
+            return base | {"status": "ja_preenchida", "ie": dados["ie"], "gravou": False}
+        if nfe.url_cadastro(uf) is None:
+            return base | {"status": "uf_sem_servico", "gravou": False,
+                           "mensagem": f"a SEFAZ de {uf or '?'} não oferece a consulta de cadastro: informe a IE no cadastro"}
+        pfx, senha = self.c.abrir_certificado(usuario_id, empresa_id, mestra)
+        r = self.fabrica_sefaz(uf=uf, producao=True, pfx=pfx, senha=senha).consultar_cadastro(emp["cnpj"])
+        if not r.alcancou:
+            return base | {"status": "sefaz_sem_resposta", "gravou": False, "mensagem": "a SEFAZ não respondeu; tente de novo"}
+        if r.cstat not in ("111", "112"):
+            return base | {"status": "sefaz_recusou", "gravou": False, "cstat": r.cstat, "mensagem": r.motivo[:200]}
+        cnpj = _dig(emp["cnpj"])
+        ativas = [i for i in r.inscricoes if i["situacao"] == "1" and i["uf"] == uf and i["cnpj"] == cnpj
+                  and re.fullmatch(r"\d{2,14}", i["ie"])]
+        if len(ativas) != 1:
+            return base | {"status": "sem_ie_ativa" if not ativas else "varias_ie", "gravou": False, "cstat": r.cstat,
+                           "ies": [i["ie"] for i in ativas],
+                           "mensagem": "a SEFAZ não tem IE habilitada para este CNPJ nesta UF" if not ativas else
+                           "a SEFAZ devolveu mais de uma IE habilitada: escolha a certa no cadastro"}
+        achada = ativas[0]
+        dados = {k: str(dados.get(k) or "") for k in CADASTRO} | {"ie": achada["ie"], "uf": uf}
+        completados = []
+        end = achada["endereco"]
+        if end["municipio_ibge"] == str(emp["municipio_ibge"]):
+            for k in ("logradouro", "numero", "complemento", "bairro", "cep", "municipio"):
+                if not dados[k] and end[k]:
+                    dados[k] = end[k]
+                    completados.append(k)
+        with self.c.trava:
+            self.c.bd.execute("insert into nfe_cadastro values (?, ?, ?) on conflict(empresa_id) do update set "
+                              "dados = excluded.dados, atualizada = excluded.atualizada",
+                              (empresa_id, json.dumps(dados, ensure_ascii=False), _agora()))
+        return base | {"status": "preenchida", "ie": achada["ie"], "gravou": True, "endereco_completado": completados}
+
     def _definir_proximo(self, empresa_id: str, producao: bool, serie: int, proximo) -> None:
         try:
             n = int(str(proximo))
@@ -131,6 +184,18 @@ class EmissorNfe:
                               "and serie = ? and ultimo = ?", (empresa_id, int(producao), serie, numero))
 
     @staticmethod
+    def _resp_tec(emp: dict, cad: dict) -> nfe.RespTec | None:
+        """Quem responde tecnicamente pelo emissor: o que o servidor declara (NFE_RESP_TEC_*) ou, sem isso, a própria
+        empresa (sistema de uso próprio), com o telefone do cadastro fiscal. Sem telefone, o grupo não vai (SC recusa
+        com 972, as outras UFs medidas aceitam): telefone inventado na nota é pior que a recusa."""
+        env = os.environ
+        fone = env.get("NFE_RESP_TEC_FONE") or cad.get("telefone", "")
+        if not nfe._dig(fone):
+            return None
+        return nfe.RespTec(cnpj=env.get("NFE_RESP_TEC_CNPJ") or emp["cnpj"], contato=env.get("NFE_RESP_TEC_CONTATO") or emp["razao"],
+                           email=env.get("NFE_RESP_TEC_EMAIL") or "james@genesisinnovation.io", fone=fone)
+
+    @staticmethod
     def _endereco_emitente(emp: dict, d: dict) -> nfe.Endereco:
         return nfe.Endereco(logradouro=d.get("logradouro", ""), numero=d.get("numero", ""), bairro=d.get("bairro", ""),
                             municipio_ibge=str(emp["municipio_ibge"]), municipio=d.get("municipio", ""),
@@ -144,7 +209,24 @@ class EmissorNfe:
         n["pedido"], n["erros"] = json.loads(n["pedido"]), json.loads(n["erros"])
         return n
 
+    # Avisado quando a nota chega a uma situação final (nfe): (tipo, empresa_id, nota pública). O webhook pendura aqui.
+    ao_mudar = None
+    FINAIS = ("emitida", "recusada", "denegada", "cancelada")
+
     def _salvar(self, nota_id: str, **campos) -> dict:
+        anterior = None
+        if campos.get("status") in self.FINAIS and self.ao_mudar:
+            linha = self.c.bd.execute("select status from nfe_notas where id = ?", (nota_id,)).fetchone()
+            anterior = linha[0] if linha else None
+        nota = self._salvar_sem_aviso(nota_id, **campos)
+        if campos.get("status") in self.FINAIS and self.ao_mudar and anterior != campos["status"]:
+            try:
+                self.ao_mudar("nfe", nota["empresa_id"], self.publica(nota))
+            except Exception as e:  # noqa: BLE001 (aviso nunca derruba a emissão)
+                print(f"webhook: aviso da nota {nota_id} falhou: {type(e).__name__}", file=sys.stderr)
+        return nota
+
+    def _salvar_sem_aviso(self, nota_id: str, **campos) -> dict:
         campos["atualizada"] = _agora()
         if "erros" in campos:
             campos["erros"] = json.dumps(campos["erros"], ensure_ascii=False)
@@ -176,21 +258,24 @@ class EmissorNfe:
 
     # ------------------------------------------------------------------ emitir
 
-    def emitir(self, usuario_id: str, empresa_id: str, pedido: dict, *, limite_mes: int | None, mestra: bytes) -> dict:
+    def emitir(self, usuario_id: str, empresa_id: str, pedido: dict, *, limite_mes: int | None, mestra: bytes,
+               _entrada: dict | None = None) -> dict:
+        """`_entrada` só vem de `entrada_estorno` (nunca do corpo do pedido): marca a nota como de entrada própria."""
         emp = self.c.empresa(usuario_id, empresa_id)
         ref = str(pedido.get("ref") or secrets.token_urlsafe(12))
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", ref):
             raise Erro(422, "ref_invalido", "ref aceita letras, números e _ . : - (até 64)")
         linha = self.c.bd.execute("select id from nfe_notas where empresa_id = ? and ref = ?", (empresa_id, ref)).fetchone()
         existente = self.nota_por_id(linha[0]) if linha else None
-        if existente and existente["status"] in ("emitida", "denegada"):
+        # Cancelada também é final: o mesmo ref nunca vira uma segunda nota (a expedição pede de novo e precisa ver isso).
+        if existente and existente["status"] in ("emitida", "denegada", "cancelada"):
             return self.publica(existente)
         cad = self.cadastro(usuario_id, empresa_id)
         if emp["regime"] not in nfe.CRT:
             raise Erro(422, "regime_sem_nfe", "NF-e por aqui é para Simples Nacional e MEI; regime normal ainda não")
         if not cad["pronto"]:
             raise Erro(409, "cadastro_nfe_incompleto", "preencha o cadastro da NF-e da empresa (IE e endereço) antes")
-        p = self._validar(pedido)
+        p = self._validar(pedido) | (_entrada or {})
         if p["producao"] and not self.producao:
             raise Erro(403, "producao_desligada", "este servidor só emite nota de teste (sem valor fiscal)")
         if existente and bool(existente["producao"]) != p["producao"]:
@@ -263,7 +348,9 @@ class EmissorNfe:
                                       str(x.get("descricao") or "")) for x in p["pagamentos"]],
             serie=nota["serie"], numero=nota["numero"], producao=p["producao"],
             emitida_em=self.agora() - ATRASO_RELOGIO, frete=Decimal(p["frete"]), presencial=p["presencial"],
-            natureza=p["natureza"], informacoes=p["informacoes"])
+            natureza=p["natureza"], informacoes=p["informacoes"], resp_tec=self._resp_tec(emp, cad),
+            entrada=bool(p.get("entrada")), finalidade=str(p.get("finalidade") or "1"),
+            referenciadas=tuple(r for r in [p.get("referenciada")] if r))
 
     def _recusar(self, emp: dict, nota: dict, erros: list[dict]) -> dict:
         self.c.devolver_nota(emp["id"], nota["mes"])
@@ -310,3 +397,118 @@ class EmissorNfe:
             r = sefaz.autorizar(nota["xml_assinado"], lote=str(secrets.randbelow(10**15)))
             return self._resultado(sefaz, emp, cad, nota, r, chave_priv, cert, 0)
         return nota
+
+    # ------------------------------------------------------------------ entrada própria que anula uma saída
+    # Nasceu das NF-e 8 e 13 da filial de Palhoça (série 7, 11/2026): a mercadoria saiu pela matriz no Rio e as notas
+    # passaram das 24 h do cancelamento. A saída não se apaga: emite-se uma NF-e de ENTRADA (tpNF 0) do próprio emitente,
+    # com a chave dela em NFref, os mesmos itens, quantidades, valores e destinatário, e o CFOP e a natureza que o
+    # contador escolher (o código não fixa CFOP fiscal).
+
+    def entrada_estorno(self, usuario_id: str, empresa_id: str, *, chave_referenciada: str, cfop: str, natureza: str,
+                        ambiente: str = "teste", finalidade: str = "1", limite_mes: int | None, mestra: bytes) -> dict:
+        emp = self.c.empresa(usuario_id, empresa_id)
+        chave = _dig(chave_referenciada)
+        if len(chave) != 44:
+            raise Erro(422, "chave_invalida", "chave da NF-e referenciada tem 44 dígitos")
+        cfop = str(cfop or "").strip()
+        if not re.fullmatch(r"[123]\d{3}", cfop):
+            raise Erro(422, "cfop_invalido", "CFOP de entrada tem 4 dígitos e começa com 1, 2 ou 3 (o contador escolhe)")
+        if not nfe._texto(natureza, 60):
+            raise Erro(422, "natureza_obrigatoria", "informe a natureza da operação (ex.: o que o contador indicou)")
+        ambiente = {"homologacao": "teste"}.get(str(ambiente or ""), str(ambiente or ""))
+        if ambiente not in ("teste", "producao"):
+            raise Erro(422, "ambiente_invalido", 'ambiente é "homologacao"/"teste" (sem valor fiscal) ou "producao"')
+        if str(finalidade) not in nfe.FINALIDADES:
+            raise Erro(422, "finalidade_invalida", "finalidade: 1 (normal) ou 4 (devolução)")
+        linha = self.c.bd.execute("select id from nfe_notas where empresa_id = ? and chave = ?", (empresa_id, chave)).fetchone()
+        if not linha or chave[6:20] != _dig(emp["cnpj"]):
+            raise Erro(404, "referenciada_nao_encontrada", "a chave não é de uma NF-e desta empresa emitida por aqui")
+        ref_nota = self.nota_por_id(linha[0])
+        orig = ref_nota["pedido"]
+        if ref_nota["status"] != "emitida" or not ref_nota["protocolo"] or orig.get("entrada"):
+            raise Erro(409, "referenciada_nao_autorizada", "só se anula por aqui uma NF-e de saída autorizada (status emitida)")
+        if ambiente == "producao" and not ref_nota["producao"]:
+            raise Erro(409, "referenciada_de_teste", "nota de produção não referencia nota de homologação")
+        # Uma anulação por chave e ambiente: repetir devolve a mesma nota, nunca uma segunda.
+        ref = f"estorno-{'teste-' if ambiente == 'teste' else ''}{chave}"
+        existe = self.c.bd.execute("select id from nfe_notas where empresa_id = ? and ref = ?", (empresa_id, ref)).fetchone()
+        if existe and self.nota_por_id(existe[0])["status"] in ("emitida", "denegada", "cancelada"):
+            return self.publica(self.nota_por_id(existe[0]))
+        # A situação de AGORA na SEFAZ, no ambiente da nota referenciada: cancelada por fora não se anula de novo.
+        pfx, senha = self.c.abrir_certificado(usuario_id, empresa_id, mestra)
+        q = self.fabrica_sefaz(uf=nfe.UF_DO_CUF.get(chave[:2], ""), producao=bool(ref_nota["producao"]), pfx=pfx,
+                               senha=senha).consultar(chave)
+        if not q.alcancou:
+            raise Erro(502, "sefaz_sem_resposta", "a SEFAZ não respondeu à consulta da nota referenciada; nada foi emitido")
+        if not q.autorizada:
+            raise Erro(409, "referenciada_nao_autorizada", f"a SEFAZ diz que a nota referenciada não está autorizada: "
+                       f"{q.cstat} {q.motivo}".strip()[:300])
+        itens = [i | {"cfop": cfop} for i in orig["itens"]]
+        pedido = {"ref": ref, "ambiente": ambiente, "destinatario": orig["destinatario"], "itens": itens,
+                  "frete": orig.get("frete") or "0", "presencial": orig.get("presencial", False), "natureza": natureza,
+                  "pagamentos": [{"forma": "sem_pagamento", "valor": "0"}],
+                  "informacoes": f"NF-e de entrada para anulacao da NF-e {chave} (serie {ref_nota['serie']}, numero "
+                                 f"{ref_nota['numero']}), autorizada sob o protocolo {ref_nota['protocolo']}."}
+        return self.emitir(usuario_id, empresa_id, pedido, limite_mes=limite_mes, mestra=mestra,
+                           _entrada={"entrada": True, "finalidade": str(finalidade), "referenciada": chave})
+
+    # ------------------------------------------------------------------ cancelar (evento 110111)
+
+    def cancelar(self, usuario_id: str, empresa_id: str, nota_id: str, *, justificativa: str, mestra: bytes) -> dict:
+        """Cancelamento na SEFAZ da UF, no ambiente em que a NOTA saiu. Antes de mandar o evento, consulta a chave: nota já
+        cancelada na SEFAZ (por outro sistema, ou por um evento cuja resposta se perdeu) só é registrada aqui, sem evento
+        novo. Fora de 24 h da autorização recusa aqui: o cancelamento extemporâneo é pedido à SEFAZ da UF, não por evento."""
+        emp = self.c.empresa(usuario_id, empresa_id)
+        linha = self.c.bd.execute("select id from nfe_notas where id = ? and empresa_id = ?", (nota_id, empresa_id)).fetchone()
+        if not linha:
+            raise Erro(404, "nota_nao_encontrada", "nota não encontrada")
+        nota = self.nota_por_id(nota_id)
+        if nota["status"] == "cancelada":
+            return self.publica(nota)
+        if nota["status"] != "emitida" or not nota["chave"] or not nota["protocolo"]:
+            raise Erro(409, "nota_nao_emitida", "só nota emitida (autorizada) pode ser cancelada")
+        try:
+            xjust = nfe.texto_evento(justificativa, 15, 255, "justificativa")
+        except nfe.NfeInvalida as e:
+            raise Erro(422, "justificativa_invalida", str(e)) from None
+        cad = self.cadastro(usuario_id, empresa_id)
+        pfx, senha = self.c.abrir_certificado(usuario_id, empresa_id, mestra)
+        producao = bool(nota["producao"])
+        sefaz = self.fabrica_sefaz(uf=nfe.UF_DO_CUF.get(nota["chave"][:2], cad["uf"]), producao=producao, pfx=pfx, senha=senha)
+        q = sefaz.consultar(nota["chave"])
+        if not q.alcancou:  # nunca manda evento às cegas: sem saber a situação de agora, não cancela
+            raise Erro(502, "sefaz_sem_resposta", "a SEFAZ não respondeu à consulta da nota; nada foi enviado. Tente de novo.")
+        if q.cstat in nfe.CANCELADA:
+            return self.publica(self._salvar(nota_id, status="cancelada", erros=[]))
+        autorizada_em = self._autorizada_em(nota)
+        if autorizada_em and self.agora() - autorizada_em > nfe.PRAZO_CANCELAMENTO:
+            raise Erro(409, "fora_do_prazo", "passou de 24 h da autorização: o cancelamento agora é pedido à SEFAZ da UF "
+                       "(extemporâneo), não por aqui")
+        chave_priv, cert, _ = pkcs12.load_key_and_certificates(pfx, senha.encode())
+        try:
+            evento = nfe.montar_cancelamento(chave=nota["chave"], protocolo=nota["protocolo"], cnpj=emp["cnpj"],
+                                             producao=producao, justificativa=xjust, quando=self.agora() - ATRASO_RELOGIO)
+        except nfe.NfeInvalida as e:
+            raise Erro(422, "cancelamento_invalido", str(e)) from None
+        assinado = nfe.assinar(evento, chave_priv, cert)
+        r = sefaz.evento(assinado, lote=str(secrets.randbelow(10**15)))
+        if r.alcancou and r.registrado:
+            return self.publica(self._salvar(nota_id, status="cancelada", erros=[], evento_xml=nfe.proc_evento(assinado, r.ret_xml)))
+        confere = sefaz.consultar(nota["chave"])  # sem resposta ou recusa: a SEFAZ pode ter registrado mesmo assim
+        if confere.alcancou and confere.cstat in nfe.CANCELADA:
+            return self.publica(self._salvar(nota_id, status="cancelada", erros=[]))
+        if not r.alcancou:
+            raise Erro(502, "sefaz_sem_resposta", "a SEFAZ não respondeu; a nota segue emitida. Tente de novo.")
+        raise Erro(422, "cancelamento_recusado", f"{r.cstat} {r.motivo}".strip()[:300] or "recusado pela SEFAZ")
+
+    @staticmethod
+    def _autorizada_em(nota: dict) -> dt.datetime | None:
+        """Quando a SEFAZ autorizou (dhRecbto do protocolo); sem ele, quando a nota foi criada aqui (sempre antes)."""
+        m = re.search(r"<dhRecbto>([^<]+)</dhRecbto>", nota.get("xml") or "")
+        for valor in ((m.group(1),) if m else ()) + (str(nota.get("criada") or ""),):
+            try:
+                quando = dt.datetime.fromisoformat(valor)
+            except ValueError:
+                continue
+            return quando if quando.tzinfo else quando.replace(tzinfo=dt.timezone.utc)
+        return None

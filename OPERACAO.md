@@ -23,7 +23,7 @@ os links ficam no Pagar sem uso. Risco aceito: conta grátis sem teto pela API; 
 | peça | de quem | onde |
 |---|---|---|
 | motor de cálculo + tabelas (CST, cClassTrib, NCM/NBS, alíquotas de referência) | **Receita Federal**, MIT, commit fixo em `RTC_COMMIT` do `Dockerfile` | `github.com/ReceitaFederal/calculadora-rtc-regime-regular` |
-| porta (página, `/health`, repasse de `/api/*` com lista de rotas, teto por IP e limite de corpo) | nossa | `servidor.py` |
+| porta (página, `/health`, repasse de `/api/*` com lista de rotas, teto por IP e limite de corpo; chave de conta de serviço conta por conta, `NOTA_TETO_SERVICO_MINUTO` = 1200/min, e o 429 traz `Retry-After`) | nossa | `servidor.py` |
 | página | nossa | `web/` |
 | MCP (`POST /mcp`: `calcular_cbs_ibs`, `tabelas_cbs_ibs`, `aliquotas_referencia`, `versao_motor`; só leitura, mesmo teto por IP contado por chamada) | nosso, chama o mesmo motor | `mcp.py` |
 
@@ -99,11 +99,24 @@ módulo fiscal de produto que o James Negócio vai usar (plano em `docs/produtos
   333260001074257, consulta pela chave = 100); **nº 2 pelo emissor completo**, que começou do 1, levou 539 da SEFAZ e
   pulou sozinho (protocolo 333260001074259); repetir o mesmo `ref` devolveu a mesma nota sem reenviar. XML do nfeProc e
   DANFE (BrazilFiscalReport 1.4.0) gerados das duas.
-- **API**: `GET|PUT /conta/empresas/<id>/nfe/cadastro`, `GET|POST /conta/empresas/<id>/nfe`,
+- **API**: `GET|PUT /conta/empresas/<id>/nfe/cadastro`, `POST /conta/empresas/<id>/nfe/buscar-ie`, `GET|POST /conta/empresas/<id>/nfe`,
   `GET /conta/empresas/<id>/nfe/<nota>/xml|pdf` (download com o nome da chave). **MCP**: `cadastro_nfe`, `emitir_nfe`,
   `listar_nfe`. **Painel**: seção "Nota de produto (NF-e)" com cadastro, CEP pelo ViaCEP, itens, frete, pagamento e
   Teste/Valor fiscal.
-- **Fora desta versão**: regime normal, cancelamento e carta de correção da NF-e (eventos 110111/110110), inutilização de
+- **IE pela SEFAZ (24/11)**: `buscar-ie` chama a Consulta Cadastro 4.00 (consCad 2.00) da UF da empresa com o TLS
+  mútuo do A1 dela; endereços e regra da nfelib 3.3 (`CADASTRO_URL` em `nfe.py`: SC, AC, ES, PB, RN e RS pelo
+  `cad.svrs.rs.gov.br`; UFs sem o serviço respondem `uf_sem_servico`). Grava só com exatamente uma IE habilitada
+  (cSit 1) do CNPJ na UF; várias, nenhuma ou recusa da SEFAZ não gravam nada e voltam com o motivo.
+- **Cancelamento da NF-e (evento 110111, 27/11)**: `POST /conta/empresas/<id>/nfe/<nota>/cancelar` com `justificativa`
+  (15 a 255 caracteres, sem acento no XML) e `confirmar: true`; MCP `cancelar_nfe`; botão **Cancelar** na lista do painel.
+  Vai ao RecepcaoEvento4 da autorizadora da UF da chave (SC pela SVRS), no ambiente em que a nota saiu, assinado como a
+  NF-e (`nfe.montar_cancelamento`, conferido contra o XSD `envEventoCancNFe_v1.00` da nfelib). **Antes** de mandar o
+  evento consulta a chave: já cancelada na SEFAZ (101/151) só é registrada, sem evento novo. Só até 24 h da autorização
+  (`dhRecbto`): fora disso recusa aqui (o extemporâneo é pedido à SEFAZ da UF). 135/136/155 = `cancelada` com o
+  procEventoNFe guardado (`GET .../nfe/<nota>/evento`); rejeição mantém `emitida` e devolve cStat e motivo; sem resposta
+  consulta de novo antes de dizer qualquer coisa. O mesmo `ref` de nota cancelada nunca vira outra nota. Nasceu da NF-e
+  7/4 de Palhoça, duplicada com a do Rio e cancelada por script à mão com o emissor da factory.
+- **Fora desta versão**: regime normal, carta de correção da NF-e (evento 110110), inutilização de
   número (lacuna deixada por recusada no meio), NFC-e e devolução. Dívida declarada: o emissor da `apps/factory` (Kiki,
   Bling) segue sendo uma segunda cópia; o caminho é a Kiki virar uma empresa daqui e ele ser aposentado.
 
@@ -193,6 +206,8 @@ todo município; quem está em município inativo no teste só emite em produç�
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | o cliente OAuth da Genesis (cofre `genesis-ferramentas`); redirect `https://<host>/entrar/google/retorno` por `google-oauth-uri.py --gravar` | o botão "Entrar com Google" responde 503 |
 | `NOTA_PAINEL_EMAILS` (opcional) | e-mails (vírgula) que entram no painel de uso `/operacao` pelo login Google | o painel responde 403 para todos |
 | `PAGAR_TOKEN` (opcional) | token da API do Genesis Pagar | todo mundo fica no plano grátis |
+| `ANTHROPIC_API_KEY` (opcional) | chave da API da Anthropic (cofre `factory-cauteloso/ANTHROPIC_API_KEY`) para o James Contador | o cartão do James Contador some do painel e `/conta/contador` responde 503 |
+| `NOTA_CONTADOR_MODELO`, `NOTA_CONTADOR_TETO_USD`, `NOTA_CONTADOR_MSGS_DIA` (opcionais) | modelo (padrão `claude-opus-5-5`), teto de gasto do dia em US$ para o servidor todo (padrão 10) e mensagens por pessoa por dia (padrão 30) | os padrões |
 
 **Perder a `NOTA_CHAVE_MESTRA` é perder todos os certificados guardados** (os clientes sobem de novo). Ela vai para o
 Secret Manager com versão, e trocá-la exige reembrulhar as chaves de dados (ainda não há script: fio aberto).
@@ -208,8 +223,10 @@ Secret Manager com versão, e trocá-la exige reembrulhar as chaves de dados (ai
 
 ## Repositório público (espelho)
 
-`github.com/thiagopatzdorf/nota-aberta`, público e MIT desde 18/11/2026 (decisão do Thiago: "é MIT, a ideia é se
-posicionar como player"). A fonte é esta pasta; o público é espelho por `apps/factory/bin/publicar-repo.py <pasta>
+`github.com/thiagopatzdorf/nota-aberta`, público desde 18/11/2026, MIT até 27/11/2026 (decisão do Thiago: "é MIT, a ideia é se
+posicionar como player") e **AGPL-3.0-only ou licença comercial** daí em diante (Thiago, 27/11: "AGPL as próximas versões
+ou mediante valor comercial"; regras em `LICENCA.md`). Antes de publicar a primeira versão AGPL no espelho, confira se
+entrou PR de fora: contribuição de terceiro precisa concordar com a licença dupla. A fonte é esta pasta; o público é espelho por `apps/factory/bin/publicar-repo.py <pasta>
 nota-aberta --confirmar` na factory-01 (monte a pasta com `git archive <commit>:apps/sistemas/nota-aberta`). O script
 recusa publicar por cima de PR de fora ainda não trazido para cá. Inversa: `--despublicar --confirmar` (volta a privado).
 
@@ -222,7 +239,12 @@ dos três projetos sob MIT e registra os hashes das versões iniciais. Conferido
 |---|---|---|
 | Regime Regular 1.6.1 (este app) | `150cccbe414d4a5edea703e4f7a424af5aa222c7` | igual |
 | Simples Nacional 0.0.6 | `c5b0f01c8351c3f0d0795cc617b29d233e9f98df` | igual |
-| DANFSe Service 1.0.0 | `8d79e6b2f7fad6375340afcb51c85ed370c64a14` | igual |
+| DANFSe Service 1.0.0 | `8d79e6b2f7fad6375340afcb51c85ed370c64a14` | igual; compilado com o patch `danfse/0001-*` (abaixo) |
+
+O DANFSe roda o commit da Portaria **mais um patch nosso** desde 30/11/2026 (decisão do dono), porque o PDF oficial saía
+errado em nota de produção: "Ambiente Gerador: Ambiente de Homologação" (o `ambGer` é Prefeitura/Sistema Nacional, não
+produção/homologação) e a Lei 12.741 com R$ 0,00 para o Simples que informa `pTotTribSN`. Detalhes na seção "Ajuste no
+DANFSe oficial" no fim deste arquivo. O motor de cálculo (Regime Regular) continua sem alteração nenhuma.
 
 A Portaria e a página avisam: decisão judicial ou interpretação tributária diferente pode exigir adaptação, e
 a publicação não traz garantia, suporte nem efeito vinculante. A página repete isso ao público.
@@ -317,6 +339,27 @@ e quem abria no navegador via `{"erro": "não encontrado"}`; não havia página 
   `Allow: POST`, como manda a spec do Streamable HTTP; outro cliente recebe um JSON dizendo como usar.
 - `/api`, `/api/` e `/api/docs` redirecionam para `/docs`. O Swagger do motor oficial segue em `/api/swagger-ui.html`.
 
+### DPS transmitida guardada (22/11/2026)
+
+Rony (SP) recebeu E0116 no teste com a IM salva e perguntou se `prest/IM` estava no XML transmitido. Não havia como
+provar: a DPS era montada na hora e só o resultado ficava. Agora cada tentativa guarda a DPS assinada exatamente como foi
+(`notas.dps_xml`, coluna criada no `Emissor.__init__` se faltar) e a pessoa baixa em "XML enviado" no painel ou em
+`GET /conta/empresas/<id>/notas/<nota>/dps` (só a própria nota; tentativas antes disso dão 404 `dps_nao_guardada`).
+O XML assinado leva o certificado público e nenhuma chave.
+
+### Plataformas: webhook e chave por loja (22/11/2026)
+
+Pedido de um SaaS de estética automotiva: as lojas dele emitem NFS-e para os clientes de dentro do sistema dele.
+- **Chave por loja**: `POST /conta/chaves` com `empresa_id` (coluna `chaves.empresa_id`, migração aditiva). A chave só
+  enxerga aquela empresa (`/conta/eu` reduzido a ela, sem e-mail) e não cria empresa, chave nem webhook (403
+  `chave_restrita`).
+- **Webhook** (`webhook.py`): um endereço por conta (`PUT/GET/DELETE /conta/webhook`, `POST /conta/webhook/teste`).
+  Eventos `nfse.*`/`nfe.*` quando a nota chega a situação final (gancho `ao_mudar` no `_salvar` dos dois emissores,
+  só na mudança). Assinatura `X-Nota-Assinatura: sha256=HMAC(segredo, timestamp + "." + corpo)`; segredo mostrado uma
+  vez. Só https para IP público, conferido no cadastro **e** a cada envio, sem seguir redirecionamento (SSRF).
+  Tentativas em 0, 30 s e 5 min, fora da requisição de emissão; as últimas 50 entregas por conta ficam em
+  `webhook_entregas` e aparecem no painel.
+
 ## Indexação no Google e no Bing (21/11/2026)
 
 `web/robots.txt` (fecha `/conta/`, `/entrar/`, `/operacao` e `/painel.html`), `web/sitemap.xml` (só páginas com
@@ -325,3 +368,101 @@ e quem abria no navegador via `{"erro": "não encontrado"}`; não havia página 
 `sc-domain:genesisinnovation.io` pelas `search_console_*` do Factory MCP, sitemap enviado. Bing e Yandex: IndexNow,
 chave pública em `web/nota-aberta-indexnow-*.txt` (o arquivo traz a própria chave). Página nova pública = linha no
 sitemap + ping do IndexNow com a URL.
+
+## Serviço x produto e Simples híbrido (27/11/2026)
+
+Retorno do Beto (contador, 27/11) olhando o painel: (1) nota de serviço não leva NCM, só o código de tributação
+nacional, a descrição e o NBS; ele estava no cartão da NF-e, que pedia NCM e CSOSN; (2) empresa do Simples no regime
+**híbrido** (LC 214/2025, art. 41: optante que recolhe CBS e IBS pelo regime regular) precisa ver valor e percentual
+de CBS e IBS. O que mudou:
+
+- O painel tem duas abas, **Serviço (NFS-e)** e **Produto (NF-e)**, uma de cada vez (lembrada no navegador; começa
+  em Serviço). O cartão da NF-e manda quem presta serviço para a outra aba.
+- A empresa ganha `ibscbs_regular` (Simples híbrido), só para ME/EPP do Simples (`PATCH /conta/empresas/<id>` e MCP
+  `editar_empresa`). Com ele, toda NFS-e exige NBS e sai com o grupo IBS/CBS: sem NBS ou com `ibscbs: false` é 422
+  `ibscbs_obrigatorio` antes de gastar cota, e `conferir_nfse` aponta o `nbs` que falta.
+- A prévia mostra CBS e IBS (estadual + municipal) com percentual e valor, e a lista de notas mostra o percentual que
+  a Sefin aplicou ao lado de cada valor (`pCBS`, `pIBSUF` + `pIBSMun`, `pAliqAplic`).
+- **Não feito, a conferir**: se o leiaute da DPS tem campo próprio para o Simples híbrido (hoje a nota vai como ME/EPP,
+  `opSimpNac` 3, com o grupo IBS/CBS). Para tirar dúvida de NBS, o Beto mandou acesso ao ClassTrib
+  (`app.classtrib.com`); login e senha no cofre, `nota-aberta/CLASSTRIB_LOGIN` e `CLASSTRIB_SENHA` (conta dele).
+
+## App de iPhone (27/11/2026)
+
+Projeto em `apps/sistemas/nota-aberta-app` (README lá): o site num WKWebView, com o login do Google fora dele pelo
+protocolo de bilhete de `app_nativo.py` (`/entrar/google?app=<desafio>` → `io.genesisinnovation.reforma://entrar?t=` →
+`/app/entrar?t=&v=`). Sem o app, nada muda: sem `?app=` o login segue gravando a sessão como antes.
+
+## James Contador (27/11/2026)
+
+Pedido do Thiago: *"uma IA chamada James Contador dentro do sistema que faz a mão das notas e das paradas, com referência
+de tributos"*. Código em `contador.py`, rotas `/conta/contador` (conversa e estado) e `/conta/contador/confirmar`.
+
+- O modelo usa as mesmas ferramentas do MCP, com a identidade de quem escreveu. Número de tributo só sai do motor oficial.
+- Emitir, cancelar e mudar cadastro nunca rodam pelo modelo: voltam como ação pendente com um botão Confirmar na tela.
+- Teto em código, conferido antes de cada chamada: US$ por dia para o servidor todo e mensagens por pessoa por dia
+  (tabela `contador_uso` no banco das contas: dia, pessoa, mensagens, custo). O texto da conversa não fica no servidor.
+- Ligar: `apps/factory/bin/pacote_segredo.py nota-aberta --chave ANTHROPIC_API_KEY=factory-cauteloso/ANTHROPIC_API_KEY
+  --confirmar` na factory-01 e reiniciar o pod. Desligar: `--remover ANTHROPIC_API_KEY`.
+- Testes: `tests/test_contador.py` (modelo falso roteirizado; nenhuma chamada paga).
+
+## A mesma empresa em várias contas e vários logins num cadastro (30/11/2026)
+
+Ordem do Thiago depois que o Beto, com duas contas Google, levou 409 `cnpj_de_outra_conta` ao cadastrar o mesmo CNPJ:
+*"Deixa as duas com acesso. Não pode ter esse tipo de impedimento. Seja água."*
+
+- **A empresa é uma linha só** (`empresas.cnpj` segue `unique`): a numeração da DPS e da NF-e é por empresa, e duas linhas com o
+  mesmo CNPJ dariam número repetido na Receita (`test_numeracao_continua_unica_com_duas_contas`). O vínculo é que é
+  muitos-para-muitos: `empresa_usuarios(empresa_id, usuario_id)`. `empresas.usuario_id` fica como "quem cadastrou primeiro";
+  quem decide acesso é só o vínculo (`Contas._tem_acesso`). A migração copia o dono antigo para o vínculo na abertura do banco.
+- **Entrar numa empresa que já existe pede o A1 dela.** `POST /conta/empresas` com CNPJ de outra conta responde **202**
+  `confirme_com_certificado` com o `empresa_id`; o `POST /conta/empresas/<id>/certificado` com o A1 válido daquele CNPJ cria o
+  vínculo. Sem ele, a empresa segue 404 (as notas têm dados de tomador). Qualquer conta vinculada troca o certificado; o último
+  vale para todas. Sair sem apagar dos outros: `DELETE /conta/empresas/<id>/vinculo` (a última conta não sai).
+- **Cadastro nosso** (`cadastros`, `usuarios.cadastro_id`; vazio = o login é o próprio cadastro): logins da mesma pessoa veem as
+  empresas uns dos outros e o plano pago num e-mail vale para o cadastro inteiro (`Planos.do_cadastro`). Sem tela; dentro do pod:
+  `/venv/bin/python cadastro.py vincular|ver|separar <usu...>` e, para suporte sem certificado,
+  `cadastro.py vincular-empresa|sair-empresa <usu> <emp>`.
+- Webhook de nota vai para todas as contas vinculadas à empresa, cada uma no seu endereço.
+- Testes: `tests/test_multiconta.py`.
+
+## PDF da nota pelo MCP e por link assinado (30/11/2026)
+
+Pedido de um cliente que emite em produção pelo MCP com o Claude dele: `emitir_nfse` e `listar_notas` devolviam a chave, mas o
+DANFSe só saía entrando no painel, nota por nota.
+
+- **`pdf_url` em toda nota emitida** de `emitir_nfse`, `listar_notas`, `emitir_nfe` e `listar_nfe` (e nas rotas REST que elas
+  usam), com `pdf_url_vence` (unix). Nota não emitida, cancelada ou sem o XML autorizado vem com `pdf_url: null`.
+- **O link**: `GET /conta/pdf/<nfse|nfe>/<nota_id>?ate=<unix>&ass=<hmac>`, sem login. `ass` é HMAC-SHA256 do
+  `NOTA_SEGREDO_SESSAO` (nenhum segredo novo) sobre `pdflink|tipo|empresa|nota|ate`; vale 7 dias (`pdf_link.VALIDADE_S`).
+  Assinatura errada, de outra nota, de outro tipo ou nota inexistente: o mesmo 403 `link_invalido` (não revela o que existe);
+  vencido: 403 `link_vencido`; nota cancelada depois do link: 404. Serve só o PDF, nunca o XML.
+- **Revogar todos os links**: trocar `NOTA_SEGREDO_SESSAO` (derruba também as sessões abertas). Não há revogação de um link só:
+  ele vence sozinho em 7 dias.
+- **O arquivo direto**: ferramentas MCP `baixar_pdf_nfse` e `baixar_pdf_nfe` (empresa_id, nota_id) devolvem `pdf_base64`,
+  `arquivo`, `tamanho` e o `pdf_url`, pelas rotas `.../notas/<id>/pdf.json` e `.../nfe/<id>/pdf.json` (com login).
+- Código: `pdf_link.py` e `Conta._com_pdf`/`_pdf_publico`/`_pdf_json` em `conta_web.py`. Testes: `tests/test_pdf_link.py`.
+
+## Ajuste no DANFSe oficial (30/11/2026)
+
+Medido na NFS-e nº 3 de um cliente (produção, `tpAmb=1`, `ambGer=2`, Simples com `pTotTribSN=6.00`, `vServ=450.00`): o PDF do
+DANFSe Service da Receita dizia "Ambiente Gerador: Ambiente de Homologação" numa nota com valor fiscal e "Federais: R$ 0,00;
+Estaduais: R$ 0,00; Municipais: R$ 0,00" na linha da Lei 12.741. Decisão do dono: ajuste nosso, mínimo, testado e documentado,
+e avisar a Receita.
+
+- **O patch**: `danfse/0001-ambiente-gerador-e-lei-12741-simples.patch`, gerado com `git diff --full-index` sobre o commit da
+  Portaria. (1) `mapaAmbienteGerador` passa a "Prefeitura"/"Sistema Nacional da NFS-e", o texto do `TSAmbGeradorNFSe` em
+  `tiposSimples_v1.01.xsd` (conferido na cópia da nfelib 3.3.0); (2) `models.TotTrib` lê `pTotTribSN` e, com os outros totais
+  zerados, a linha sai "R$ 27,00 (6,00%, Simples Nacional)" (= vServ × pTotTribSN / 100, arredondado no centavo); (3) só teste:
+  `TestLogRequests_RedacaoNuncaLogaBodyOuQuery` deles falhava em ~1% das execuções (procurava "557", que aparece nos
+  nanossegundos do timestamp; medido 2 em 200), e com `go test` no build isso derrubaria imagem ao acaso.
+- **No build**: o estágio `danfse` do `Dockerfile` copia o patch, faz `git apply` depois do checkout do commit conferido (o build
+  falha se não aplicar), roda `go test ./...` e só então compila. `tests/test_danfse_patch.py` prende o commit, o conteúdo do
+  patch e essa ordem; com `DANFSE_CHECKOUT=<clone no commit>` confere também que ele aplica.
+- **Prova (30/11)**: num clone limpo do commit, `git apply` + `go test ./...` (11 pacotes ok) + build; o mesmo XML de nota gerado
+  pelos dois binários: o oficial "Ambiente de Homologação" e "R$ 0,00", o com patch "Sistema Nacional da NFS-e" e "R$ 27,00
+  (6,00%, Simples Nacional)".
+- **Patch novo ou atualizado**: clone o repo oficial, `git checkout <DANFSE_COMMIT>`, edite com teste, `go test ./...` e
+  `git diff --full-index > danfse/0001-...patch`. **Quando a Receita corrigir**: troque o `DANFSE_COMMIT` (Portaria nova ou
+  commit novo deles) e apague o patch, o `COPY` e o `git apply`.
+- **A Receita**: texto da issue em `danfse/ISSUE-receita.md`, para o dono publicar no repositório deles.

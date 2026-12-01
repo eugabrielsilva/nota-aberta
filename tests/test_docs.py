@@ -73,3 +73,12 @@ def test_pagina_de_documentacao_abre_com_csp_e_mostra_como_conectar(app):  # noq
 def test_llms_txt_responde_texto_para_agentes(app):  # noqa: F811
     st, cab, corpo = _cru(app["url"], "/llms.txt")
     assert st == 200 and cab["Content-Type"].startswith("text/plain") and b"emitir_nfse" in corpo
+
+
+def test_licenca_e_preco_aparecem_para_agentes_no_mcp_no_llms_txt_e_na_pagina():
+    # 01/12: agente de IA que lia só o MCP ou a doc não sabia que hospedar/revender exige AGPL aberta ou licença comercial.
+    import docs
+    import mcp
+    for texto in (mcp.INSTRUCOES, docs.markdown("https://x"), docs.pagina("https://x")):
+        assert "AGPL-3.0" in texto and "licença comercial" in texto.lower() and "comercial@genesisinnovation.io" in texto
+        assert "R$ 150/mês" in texto

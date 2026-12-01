@@ -216,6 +216,11 @@ def montar(*, producao: bool, prestador: Prestador, serie: str, numero: int, emi
         doc = _dig(tomador.documento)
         if len(doc) not in (11, 14):
             raise DpsInvalida("documento do tomador é CPF (11) ou CNPJ (14)")
+        # O governo recusa com E0202 depois de gastar o número; aqui a pessoa vê antes, em português, o que trocar
+        # (30/11: a nota da R CUNHA FEITOZA foi com o CNPJ da própria empresa no lugar do CNPJ do cliente).
+        if doc == _dig(prestador.cnpj):
+            raise DpsInvalida("o CPF/CNPJ do tomador é o da própria empresa que emite; coloque o CPF ou CNPJ de quem "
+                              "contratou o serviço")
         toma = _el("toma", [_el("CNPJ" if len(doc) == 14 else "CPF", doc), _el("xNome", tomador.nome.strip()[:300]),
                             _endereco(tomador), _opt("fone", _dig(tomador.telefone)), _opt("email", tomador.email.strip()[:80])])
     trib_mun, trib_fed = _tributos(retencoes or Retencoes(), prestador, valor_centavos)

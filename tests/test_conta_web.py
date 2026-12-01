@@ -6,6 +6,7 @@ import base64
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -189,11 +190,11 @@ def test_sem_banco_configurado_a_conta_responde_503_e_a_calculadora_segue(monkey
     assert servidor.montar_conta({}) is None
 
 
-def test_certificado_de_outro_cnpj_volta_422_com_motivo(app):
+def test_certificado_vencido_no_quadro_da_empresa_volta_422_com_motivo(app):
     _, emp = _api(app, "POST", "/conta/empresas", {"cnpj": CNPJ, "razao": "Empresa", "municipio_ibge": 4205407})
     st, corpo = _api(app, "POST", f"/conta/empresas/{emp['id']}/certificado",
-                     {"pfx_base64": base64.b64encode(fazer_pfx("99999999000199")).decode(), "senha": SENHA})
-    assert st == 422 and "99999999000199" in corpo["erro"]["mensagem"]
+                     {"pfx_base64": base64.b64encode(fazer_pfx(dias=(-30, -1))).decode(), "senha": SENHA})
+    assert st == 422 and "venceu" in corpo["erro"]["mensagem"]
 
 
 def _mcp(app, nome, args, chave=True):
@@ -281,6 +282,13 @@ def test_nfe_pela_porta_http_cadastro_por_put_emissao_e_xml_com_o_nome_da_chave(
     assert b"<nfeProc" in corpo and cab["Content-Disposition"] == f'attachment; filename="{nota["chave"]}-nfe.xml"'
     _, lista = _api(app, "GET", f"/conta/empresas/{emp['id']}/nfe")
     assert [n["id"] for n in lista["notas"]] == [nota["id"]]
+    # Cancelar sem confirmar=true é recusado antes da SEFAZ (pela API e pelo MCP); a nota segue emitida.
+    st, r = _api(app, "POST", f"/conta/empresas/{emp['id']}/nfe/{nota['id']}/cancelar", {"justificativa": "x" * 20})
+    assert st == 422 and r["erro"]["codigo"] == "confirmacao_necessaria"
+    m = _mcp(app, "cancelar_nfe", {"empresa_id": emp["id"], "nota_id": nota["id"], "justificativa": "x" * 20, "confirmar": False})
+    assert m["isError"] and SefazFalsa.consultas == []
+    _, lista = _api(app, "GET", f"/conta/empresas/{emp['id']}/nfe")
+    assert lista["notas"][0]["status"] == "emitida"
 
 
 def test_suporte_publicado_cobra_100_por_mes_no_link_do_pagar_e_traz_o_whatsapp():
@@ -337,3 +345,146 @@ def test_mcp_editar_empresa_grava_im_e_regime_especial_pela_chave(app):
     assert st == 200 and "isError" not in r["result"]
     e = app["c"].empresa(app["u"]["id"], emp["id"])
     assert (e["inscricao_municipal"], e["regime_especial"]) == ("4321", "5")
+
+
+def test_xml_enviado_baixa_a_dps_da_propria_nota_e_nota_alheia_e_404(app):
+    _, emp = _api(app, "POST", "/conta/empresas", {"cnpj": CNPJ, "razao": "Empresa", "municipio_ibge": 4205407})
+    _api(app, "POST", f"/conta/empresas/{emp['id']}/certificado", {"pfx_base64": base64.b64encode(fazer_pfx()).decode(), "senha": SENHA})
+    SefinFalsa.roteiro = [ok()]
+    _, nota = _api(app, "POST", f"/conta/empresas/{emp['id']}/notas", {"codigo_servico": "010101", "descricao": "S", "valor": "1"})
+    import urllib.error
+    import urllib.request
+    cab = {"Authorization": f"Bearer {app['chave']}"}
+    url = app["url"] + f"/conta/empresas/{emp['id']}/notas/{nota['id']}/dps"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=cab), timeout=5) as r:
+        assert r.status == 200 and r.headers["Content-Type"].startswith("application/xml")
+        assert r.read() == SefinFalsa.enviadas[0].encode()
+    try:
+        urllib.request.urlopen(urllib.request.Request(url.replace(nota["id"], "nota_alheia"), headers=cab), timeout=5)
+        raise AssertionError("nota alheia não pode baixar")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+
+
+def test_conta_de_servico_nao_divide_o_teto_por_ip_e_tem_teto_proprio(app, monkeypatch):
+    # 24/11: o James Negócio (conta de serviço, um IP só: o do pod) levou 429 do teto anônimo em oito cadastros seguidos.
+    monkeypatch.setattr(servidor, "TETO", servidor.Teto(2))
+    monkeypatch.setattr(servidor, "TETO_SERVICO", servidor.Teto(5))
+    servico = app["c"].conta_de_servico("james-negocio")
+    chave = app["c"].criar_chave(servico["id"], "ponte interna")
+    cab = {"Authorization": f"Bearer {chave}"}
+    assert [_req(app["url"] + "/conta/eu", cab=cab)[0] for _ in range(6)] == [200] * 5 + [429]
+    # O mesmo IP sem chave de serviço segue com a janela anônima inteira (o serviço não gastou dela).
+    assert _req(app["url"] + "/conta/eu", cab={"Authorization": f"Bearer {app['chave']}"})[0] == 200
+
+
+def test_chave_de_cliente_e_chave_invalida_seguem_o_teto_por_ip(app, monkeypatch):
+    monkeypatch.setattr(servidor, "TETO", servidor.Teto(2))
+    monkeypatch.setattr(servidor, "TETO_SERVICO", servidor.Teto(1000))
+    cliente = {"Authorization": f"Bearer {app['chave']}"}
+    assert [_req(app["url"] + "/conta/eu", cab=c)[0] for c in (cliente, {"Authorization": "Bearer na_falsa"}, cliente)] == [200, 401, 429]
+
+
+def test_429_da_conta_diz_quando_tentar_com_retry_after_e_codigo(app, monkeypatch):
+    monkeypatch.setattr(servidor, "TETO", servidor.Teto(1))
+    cab = {"Authorization": f"Bearer {app['chave']}"}
+    _req(app["url"] + "/conta/eu", cab=cab)
+    st, corpo, cabecalhos = _req(app["url"] + "/conta/eu", cab=cab)
+    assert st == 429
+    assert corpo["erro"]["codigo"] == "limite_por_minuto"
+    assert 1 <= corpo["espera_segundos"] <= 60
+    assert cabecalhos["Retry-After"] == str(corpo["espera_segundos"])
+
+
+# ------------------------------------------------------------- login do app de iPhone (app_nativo.py)
+import hashlib
+
+import app_nativo
+
+VERIF = "v" * 43
+DESAFIO = base64.urlsafe_b64encode(hashlib.sha256(VERIF.encode()).digest()).rstrip(b"=").decode()
+
+
+def test_esquema_do_app_e_o_host_ao_contrario_registrado_no_info_plist():
+    assert app_nativo.esquema("reforma.genesisinnovation.io") == "io.genesisinnovation.reforma"
+
+
+def test_bilhete_do_app_so_vira_sessao_com_o_verificador_dentro_do_prazo():
+    s = b"s" * 32
+    b = app_nativo.bilhete(s, "usu_abc", DESAFIO, 1000)
+    assert app_nativo.trocar(s, b, VERIF, 1000) == "usu_abc"
+    assert app_nativo.trocar(s, b, "x" * 43, 1000) is None  # verificador de outro app
+    assert app_nativo.trocar(s, b, VERIF, 1000 + app_nativo.BILHETE_S) is None  # vencido
+    assert app_nativo.trocar(b"t" * 32, b, VERIF, 1000) is None  # assinado com outra chave
+    assert app_nativo.trocar(s, b.replace("usu_abc", "usu_outro"), VERIF, 1000) is None  # bilhete adulterado
+
+
+class _SemRedirecionar(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _sem_seguir(url, cab=None):
+    """(status, cabeçalhos com Set-Cookie juntos): a resposta traz vários Set-Cookie, que um dict colapsaria."""
+    abrir = urllib.request.build_opener(_SemRedirecionar)
+    try:
+        r = abrir.open(urllib.request.Request(url, headers=cab or {}), timeout=10)
+    except urllib.error.HTTPError as e:
+        r = e
+    h = dict(r.headers)
+    h["Set-Cookie"] = " | ".join(r.headers.get_all("Set-Cookie") or [])
+    return r.status if hasattr(r, "status") else r.code, h
+
+
+def test_ida_ao_google_pelo_app_guarda_o_desafio_assinado_e_desafio_torto_nao(app, monkeypatch):
+    monkeypatch.setattr(conta_web.oauth, "configurado", lambda p: True)
+    monkeypatch.setattr(conta_web.oauth, "iniciar", lambda p, base: ("https://accounts.google.com/x", "est.verif"))
+    st, cab = _sem_seguir(app["url"] + f"/entrar/google?app={DESAFIO}")
+    assert st == 302 and f"na_app={DESAFIO}." in cab.get("Set-Cookie", "")
+    st, cab = _sem_seguir(app["url"] + "/entrar/google?app=curto")
+    assert st == 302 and "na_app=;" in cab.get("Set-Cookie", "")
+
+
+
+
+def test_volta_do_google_pelo_app_manda_bilhete_ao_esquema_e_nao_grava_sessao_na_janela(app, monkeypatch):
+    monkeypatch.setattr(conta_web.oauth, "identidade", lambda *a: {"sub": "g1", "email": "ana@exemplo.com", "verificado": True})
+    selado = app_nativo.selar_desafio(app["c"].segredo, DESAFIO)
+    st, cab = _sem_seguir(app["url"] + "/entrar/google/retorno?state=est&code=c", {"Cookie": f"na_oauth=est.verif; na_app={selado}"})
+    assert st == 302 and cab["Location"].startswith("teste://entrar?t=")  # base de teste "https://teste" -> esquema "teste"
+    assert "na_sessao=" not in cab.get("Set-Cookie", "")
+    bilhete = urllib.parse.parse_qs(urllib.parse.urlsplit(cab["Location"]).query)["t"][0]
+    st, cab = _sem_seguir(app["url"] + "/app/entrar?" + urllib.parse.urlencode({"t": bilhete, "v": VERIF}))
+    assert st == 302 and cab["Location"] == "/painel.html"
+    sessao = cab["Set-Cookie"].split("na_sessao=")[1].split(";")[0]
+    assert app["c"].usuario_da_sessao(sessao)["email"] == "ana@exemplo.com"
+
+
+def test_bilhete_do_app_sem_o_verificador_certo_e_400_sem_sessao(app):
+    b = app_nativo.bilhete(app["c"].segredo, app["u"]["id"], DESAFIO, __import__("time").time())
+    st, corpo, cab = _req(app["url"] + "/app/entrar?" + urllib.parse.urlencode({"t": b, "v": "x" * 43}))
+    assert st == 400 and corpo["erro"]["codigo"] == "bilhete_invalido" and "na_sessao=" not in cab.get("Set-Cookie", "")
+
+
+# ------------------------------------------------------------- conector do Claude/ChatGPT (/mcp/<chave>)
+def _mcp_endereco(app, caminho, nome, args):
+    corpo = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": nome, "arguments": args}}
+    return _req(app["url"] + caminho, "POST", corpo)[1]["result"]
+
+
+def test_conector_por_endereco_usa_a_chave_do_caminho_como_o_bearer(app):
+    _api(app, "POST", "/conta/empresas", {"cnpj": CNPJ, "razao": "Empresa", "municipio_ibge": 4205407})
+    r = _mcp_endereco(app, f"/mcp/{app['chave']}", "listar_empresas", {})
+    assert r["structuredContent"]["empresas"][0]["cnpj"] == CNPJ
+
+
+def test_conector_com_chave_revogada_ou_torta_no_endereco_nao_ve_a_conta(app):
+    for caminho in ("/mcp/na_" + "x" * 43, "/mcp/qualquer-coisa", "/mcp/" + app["chave"] + "/../outra"):
+        r = _mcp_endereco(app, caminho, "listar_empresas", {})
+        assert r["isError"] is True, caminho
+
+
+def test_chave_do_conector_nao_vai_ao_log_do_servidor(app, capsys):
+    _mcp_endereco(app, f"/mcp/{app['chave']}", "listar_empresas", {})
+    err = capsys.readouterr().err
+    assert app["chave"] not in err and "POST /mcp/*" in err

@@ -39,6 +39,16 @@ class ServidorFila(ThreadingHTTPServer):
     # o excedente e o cliente só tenta de novo em 1 s (p95 de 1,1 s medido em 21/11, apps/factory/bin/medir-carga.py).
     request_queue_size = 128
 
+    def handle_error(self, request, client_address):
+        # Cliente que desliga no meio (BrokenPipe, ConnectionReset) ou conexão keep-alive ociosa que passa do `timeout`
+        # não é erro nosso: virava traceback de 10 linhas (99 em 72 h nos logs de 30/11) e escondia os bugs de verdade.
+        # Vira uma linha, sem IP; qualquer outra exceção continua com o traceback inteiro.
+        erro = sys.exc_info()[1]
+        if isinstance(erro, (ConnectionError, TimeoutError)):
+            sys.stderr.write(f"conexão encerrada pelo cliente: {type(erro).__name__}\n")
+            return
+        super().handle_error(request, client_address)
+
 
 AQUI = Path(__file__).resolve().parent
 WEB = AQUI / "web"
@@ -46,6 +56,9 @@ BACKEND = os.environ.get("RTC_BACKEND", "http://127.0.0.1:8081")
 PORTA = int(os.environ.get("PORT", "8080"))
 CORPO_MAX = 256 * 1024          # uma nota com centenas de itens cabe; um upload de lixo não
 TETO_POR_MINUTO = int(os.environ.get("RTC_TETO_MINUTO", "120"))
+# Conta de serviço (outro produto da casa pela ponte, ex.: james-negocio) conta por CONTA, não por IP: todo o tráfego
+# dela sai do mesmo IP do pod e dividia o teto anônimo (24/11: oito cadastros fiscais seguidos levaram 429).
+TETO_SERVICO_POR_MINUTO = int(os.environ.get("NOTA_TETO_SERVICO_MINUTO", "1200"))
 TEMPO_BACKEND = 30
 
 # (método, regex do caminho depois de /api). O resto do jar (actuator, xml de exemplo) não sai.
@@ -171,6 +184,11 @@ class Teto:
     def __init__(self, por_minuto: int, relogio=time.monotonic):
         self.por_minuto, self.relogio, self.janelas, self.trava = por_minuto, relogio, {}, threading.Lock()
 
+    def espera(self, ip: str) -> int:
+        """Segundos até a janela deste IP (ou conta) reabrir: vai no Retry-After do 429."""
+        inicio, _ = self.janelas.get(ip, (self.relogio(), 0))
+        return max(1, int(60 - (self.relogio() - inicio) + 0.999))
+
     def aceita(self, ip: str) -> bool:
         agora = self.relogio()
         with self.trava:
@@ -187,9 +205,10 @@ class Teto:
 
 
 TETO = Teto(TETO_POR_MINUTO)
+TETO_SERVICO = Teto(TETO_SERVICO_POR_MINUTO)
 CONTA = None  # conta_web.Conta quando o servidor tem banco e segredo (montar_conta); sem eles, só a calculadora
 USO = None  # uso.Uso quando há banco e segredo (montar_uso): o painel de uso em /operacao
-ROTAS_CONTA = ("/entrar/", "/sair", "/conta/")
+ROTAS_CONTA = ("/entrar/", "/sair", "/conta/", "/app/entrar")
 
 
 def montar_conta(env: dict | None = None):
@@ -254,8 +273,21 @@ class Porta(BaseHTTPRequestHandler):
     # agenda-clinica, que é o mesmo servidor da biblioteca padrão).
     timeout = 30
 
+    def _caminho_publico(self) -> str:
+        """O caminho sem a chave do conector: /mcp/<chave> vai ao log e ao painel de uso como /mcp/*."""
+        caminho = getattr(self, "path", "").split("?")[0]
+        return "/mcp/*" if caminho.startswith("/mcp/") else caminho
+
     def log_message(self, fmt, *args):  # sem IP no log: não precisamos dele guardado
-        sys.stderr.write(f"{self.command} {self.path.split('?')[0]}\n")
+        sys.stderr.write(f"{self.command} {self._caminho_publico()}\n")
+
+    def log_error(self, fmt, *args):
+        # A biblioteca chama isto também quando a conexão estoura o `timeout` ANTES do primeiro pedido, e aí
+        # `self.command`/`self.path` ainda não existem: o log_message acima levantava AttributeError (48x em 72 h,
+        # cada um com o TimeoutError encadeado). Uma linha curta, sem IP, com o que houver do pedido.
+        metodo = getattr(self, "command", None) or "-"
+        caminho = self._caminho_publico() or "-"
+        sys.stderr.write(f"{metodo} {caminho} {(fmt % args)[:200]}\n")
 
     def send_response(self, code, message=None):
         self._status = code
@@ -275,10 +307,38 @@ class Porta(BaseHTTPRequestHandler):
         if USO is None or not getattr(self, "command", None) or not self._status or self._inicio is None:
             return
         try:
-            USO.registrar(self.command, self.path.split("?")[0], self._status, (time.monotonic() - self._inicio) * 1000,
+            USO.registrar(self.command, self._caminho_publico(), self._status, (time.monotonic() - self._inicio) * 1000,
                           {k.lower(): v for k, v in self.headers.items()}, self._ip(), self._ferramentas)
         except Exception as e:  # noqa: BLE001 (contador é acessório; o erro vai ao log e o serviço segue)
             sys.stderr.write(f"painel de uso: {type(e).__name__}\n")
+
+    def _autorizacao(self) -> str:
+        """`Authorization` do pedido ou, no conector do Claude/ChatGPT (`/mcp/<chave>`), a chave que vem no endereço:
+        Claude.ai e ChatGPT só aceitam conector por URL com OAuth ou sem autenticação nenhuma."""
+        caminho = self.path.split("?")[0]
+        if caminho.startswith("/mcp/"):
+            chave = caminho[len("/mcp/"):]
+            return f"Bearer {chave}" if re.fullmatch(r"na_[A-Za-z0-9_-]{20,80}", chave) else "Bearer invalida"
+        return self.headers.get("Authorization", "")
+
+    def _teto_da_conta(self) -> tuple[Teto, str, str]:
+        """(teto, chave da janela, de quem): chave de conta de serviço conta por conta, com teto próprio; o resto (sem
+        chave, chave inválida, chave de cliente) segue o teto anônimo por IP."""
+        aut = self._autorizacao()
+        if CONTA is not None and aut.lower().startswith("bearer "):
+            uid = CONTA.c.servico_da_chave(aut[7:].strip())
+            if uid:
+                return TETO_SERVICO, "servico:" + uid, "desta conta de serviço"
+        return TETO, self._ip(), "deste IP"
+
+    def _limite(self, teto: Teto, chave: str, quem: str) -> None:
+        """429 com Retry-After e o erro no formato da conta ({"erro": {"codigo", "mensagem"}, "espera_segundos"})."""
+        espera = teto.espera(chave)
+        self._enviar(429, json.dumps({"erro": {"codigo": "limite_por_minuto",
+                                               "mensagem": f"mais de {teto.por_minuto} pedidos por minuto {quem}; "
+                                                           f"tente de novo em {espera} s"},
+                                      "espera_segundos": espera}, ensure_ascii=False).encode(),
+                     "application/json; charset=utf-8", {"Cache-Control": "no-store", "Retry-After": str(espera)})
 
     def _ip(self) -> str:
         return (self.headers.get("CF-Connecting-IP") or self.client_address[0] or "?").strip()
@@ -310,7 +370,7 @@ class Porta(BaseHTTPRequestHandler):
             return self._enviar(302, b"", "text/plain; charset=utf-8", {"Location": "/docs"})
         if caminho in ("/docs", "/llms.txt"):
             return self._docs(caminho)
-        if caminho == "/mcp":
+        if caminho == "/mcp" or caminho.startswith("/mcp/"):
             return self._mcp_get()
         if caminho.startswith("/api/"):
             return self._repassar()
@@ -324,7 +384,7 @@ class Porta(BaseHTTPRequestHandler):
         caminho = self.path.split("?")[0]
         if caminho.startswith("/api/"):
             return self._repassar()
-        if caminho == "/mcp":
+        if caminho == "/mcp" or caminho.startswith("/mcp/"):
             return self._mcp()
         if caminho.startswith(ROTAS_CONTA):
             return self._conta()
@@ -348,8 +408,9 @@ class Porta(BaseHTTPRequestHandler):
     def _conta(self):
         if CONTA is None:
             return self._json(503, {"erro": {"codigo": "conta_desligada", "mensagem": "cadastro e emissão ainda não estão ligados neste servidor"}})
-        if not TETO.aceita(self._ip()):
-            return self._json(429, {"erro": f"mais de {TETO.por_minuto} pedidos por minuto deste IP"})
+        teto, chave, quem = self._teto_da_conta()
+        if not teto.aceita(chave):
+            return self._limite(teto, chave, quem)
         try:
             n = int(self.headers.get("Content-Length") or "0")
         except ValueError:
@@ -406,14 +467,15 @@ class Porta(BaseHTTPRequestHandler):
             return chamar_motor(metodo, api, dados)
 
         conta = None
-        aut = self.headers.get("Authorization", "")
+        aut = self._autorizacao()
         if CONTA is not None and aut.lower().startswith("bearer "):
             cab_conta = {"authorization": aut}
+            teto, chave, quem = self._teto_da_conta()
 
             def conta(metodo: str, caminho: str, pedido: dict | None):
-                # Mesmo teto por IP da API: cada chamada à conta pelo MCP conta como um pedido.
-                if not TETO.aceita(ip):
-                    return 429, {"erro": f"mais de {TETO.por_minuto} pedidos por minuto deste IP"}
+                # Mesmo teto da API (/conta): cada chamada à conta pelo MCP conta como um pedido.
+                if not teto.aceita(chave):
+                    return 429, {"erro": f"mais de {teto.por_minuto} pedidos por minuto {quem}"}
                 corpo_conta = json.dumps(pedido).encode() if pedido is not None else b""
                 r = CONTA.tratar(metodo, caminho, "", cab_conta, corpo_conta)
                 return r.status, r.corpo

@@ -178,7 +178,8 @@ def test_mcp_lista_calculo_so_leitura_e_emissao_marcada_como_escrita(porta):
     ferramentas = {f["name"]: f["annotations"]["readOnlyHint"] for f in r["result"]["tools"]}
     assert st == 200 and ferramentas == {"calcular_cbs_ibs": True, "tabelas_cbs_ibs": True, "aliquotas_referencia": True,
                                          "classificar_nbs": True, "versao_motor": True, "listar_empresas": True, "editar_empresa": False, "conferir_nfse": True, "emitir_nfse": False, "cancelar_nfse": False,
-                                         "cadastro_nfe": False, "emitir_nfe": False, "listar_nfe": True, "listar_notas": True}
+                                         "cancelar_nfe": False, "cadastro_nfe": False, "emitir_nfe_entrada_estorno": False, "emitir_nfe": False, "listar_nfe": True, "listar_notas": True,
+                                         "baixar_pdf_nfse": True, "baixar_pdf_nfe": True}
 
 
 def test_mcp_calcular_repassa_a_operacao_ao_motor_oficial_sem_mexer(porta):

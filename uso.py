@@ -25,6 +25,8 @@ from collections.abc import Callable
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import bd_serial
+
 TZ = ZoneInfo("America/Sao_Paulo")
 CANAIS = ("pagina", "calculadora", "conta", "emissao", "mcp", "estatico", "outro")
 QUEM = ("pessoa", "agente", "robo")
@@ -101,7 +103,7 @@ def _minuto(agora: float) -> str:
 class Uso:
     def __init__(self, caminho: str | Path, segredo: bytes, *, host: str = "reforma.genesisinnovation.io",
                  negocio: Callable[[], dict] | None = None, relogio: Callable[[], float] = time.time):
-        self.bd = sqlite3.connect(str(caminho), check_same_thread=False, isolation_level=None)
+        self.bd = bd_serial.conectar(str(caminho), isolation_level=None)  # painel lê enquanto o despejo grava
         self.bd.executescript("pragma journal_mode=wal;" + ESQUEMA)
         self.segredo, self.host, self.negocio, self.relogio = segredo, host, negocio, relogio
         self.trava = threading.Lock()

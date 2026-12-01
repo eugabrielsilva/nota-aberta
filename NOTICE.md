@@ -1,6 +1,6 @@
 # Avisos de terceiros
 
-O código deste repositório é MIT (`LICENSE`, Genesis Innovation). Ele **não inclui** o código dos componentes
+O código deste repositório é AGPL-3.0-only ou licença comercial (`LICENCA.md`, Genesis Innovation; até 27/11/2026 era MIT). Ele **não inclui** o código dos componentes
 abaixo: o `Dockerfile` baixa e compila cada um no commit fixado, e cada um segue a própria licença.
 
 | componente | de quem | licença | como entra |
@@ -28,4 +28,6 @@ interpretação tributária diferente pode exigir adaptações, e a publicação
 garantia de suporte, compromisso de manutenção ou efeito vinculante do código.
 
 Componentes que vão entrar com a emissão de NFS-e: `nfelib` (MIT), `erpbrasil.assinatura` (MIT),
-`BrazilFiscalReport` (LGPL-3.0, usada sem modificação) e o DANFSe Service da Receita (MIT).
+`BrazilFiscalReport` (LGPL-3.0, usada sem modificação) e o DANFSe Service da Receita (MIT), este compilado do commit da
+Portaria **com um patch nosso** (`danfse/0001-ambiente-gerador-e-lei-12741-simples.patch`: o texto do "Ambiente Gerador"
+e a linha da Lei 12.741 para o Simples Nacional), aplicado no build e enviado à Receita como sugestão.

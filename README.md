@@ -6,7 +6,7 @@
 
 CBS · IBS estadual · IBS municipal · Imposto Seletivo (LC 214/2025)
 
-[![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-0f6b4f)](LICENSE)
+[![Licença AGPL-3.0 ou comercial](https://img.shields.io/badge/licen%C3%A7a-AGPL--3.0%20ou%20comercial-0f6b4f)](LICENCA.md)
 [![Motor oficial da Receita](https://img.shields.io/badge/motor-Receita%20Federal%201.6.1-0f6b4f)](https://github.com/ReceitaFederal/calculadora-rtc-regime-regular)
 [![Portaria Cotec 342/2026](https://img.shields.io/badge/vers%C3%A3o-conferida%20na%20Portaria%20342%2F2026-0f6b4f)](https://www.in.gov.br/web/dou/-/portaria-cotec-n-342-de-12-de-novembro-de-2026-744398356)
 [![MCP](https://img.shields.io/badge/MCP-4%20ferramentas-0f6b4f)](#mcp-para-agentes-de-ia)
@@ -33,6 +33,10 @@ cifrado, cota por plano, PDF oficial (o DANFSe que a Receita também abriu), API
 | 🧾 **Emissor de NFS-e** | DPS do padrão nacional (produção 1.01 e produção restrita 1.02), assinatura RSA-SHA256, envio à Sefin Nacional com o A1 só em memória, pedido repetido nunca duplica |
 | 🔐 **Certificado cifrado** | AES-256-GCM com uma chave por empresa, embrulhada por uma chave mestra fora do banco; apaga quando quiser |
 | 📄 **PDF oficial** | DANFSe Service da Receita (Go) ao lado do motor |
+
+**James Contador**: o painel tem uma IA que conversa em português, consulta as suas notas, explica CBS, IBS, NBS e
+código de tributação com o motor oficial e prepara emissão e cancelamento, que só acontecem quando você toca em
+Confirmar. Liga com `ANTHROPIC_API_KEY`; teto de gasto por dia no código (`contador.py`).
 
 ## Rodar em um minuto
 
@@ -69,6 +73,11 @@ Duas regras do motor que pegam todo mundo:
 ## MCP para agentes de IA
 
 Aponte o seu cliente MCP para `https://<seu-host>/mcp` (Streamable HTTP, só POST, sem sessão).
+
+**No Claude.ai e no ChatGPT** (conector personalizado, sem passar pela loja de apps deles): o painel gera
+`https://<seu-host>/mcp/na_<chave>`, com a chave no endereço, porque os dois só aceitam conector por URL sem cabeçalho.
+O servidor trata esse endereço como `/mcp` com `Authorization: Bearer na_<chave>` e tira a chave do log e do painel de
+uso. Revogar a chave desliga o conector.
 
 | ferramenta | faz |
 |---|---|
@@ -117,6 +126,7 @@ seria uma segunda cópia da regra fiscal, e ela divergiria da oficial na primeir
 - [x] Cancelar nota pela tela, pela API e pelo MCP (`cancelar_nfse`; evento 101101 aceito pela Sefin em 18/11)
 - [x] Inscrição municipal do prestador e regime especial de tributação do ISS (`regEspTrib`, ex.: sociedade de profissionais) por empresa, no painel, na API (`PATCH /conta/empresas/<id>`) e no MCP (`editar_empresa`) (21/11)
 - [x] Documentação da API e do MCP gerada do código em `/docs` e `/llms.txt` (21/11)
+- [x] Webhook assinado e chave de API por loja, para plataformas que emitem por várias empresas (22/11)
 - [ ] Substituir nota (cancelar e reemitir numa operação só)
 - [ ] Conferência em lote: suba as notas do seu sistema e veja onde o cálculo diverge do oficial
 
@@ -136,7 +146,13 @@ de emitir documento fiscal.
 
 ## Licença
 
-[MIT](LICENSE). Use, copie, mude e venda à vontade. Componentes de terceiros seguem as próprias licenças
-([NOTICE.md](NOTICE.md)).
+**AGPL-3.0-only ou licença comercial**, desde 27/11/2026 ([LICENCA.md](LICENCA.md)). As versões publicadas até essa
+data continuam MIT. Pela AGPL: use, mude e venda, mas quem oferece a Nota Aberta como serviço pela rede entrega o
+código-fonte com as mudanças. Produto fechado ou SaaS sem abrir o código: licença comercial com a Genesis Innovation.
+Componentes de terceiros seguem as próprias licenças ([NOTICE.md](NOTICE.md)).
+
+Usar o serviço hospedado é grátis. Preços de referência: licença comercial R$ 150/mês (R$ 290 com a sua marca),
+suporte no WhatsApp R$ 100/mês, suporte com SLA R$ 150/mês, implantação de R$ 1.000 a R$ 5.000
+([tabela](LICENCA.md#preços-de-referência-proposta-de-01122026)). Contratar: comercial@genesisinnovation.io.
 
 Feito pela [Genesis Innovation](https://genesisinnovation.io).

@@ -67,6 +67,10 @@ class Planos:
         self._cache[email] = (agora, plano)
         return plano
 
+    def do_cadastro(self, emails: list[str]) -> dict:
+        """Vários logins de um cadastro só (contas.vincular_cadastro): vale o plano de maior preço entre os e-mails."""
+        return max((self.do_email(e) for e in emails), key=lambda p: p["preco_mes"], default=self.gratis)
+
     def esquecer(self, email: str) -> None:
         """Depois de voltar do checkout: a próxima leitura pergunta de novo ao Pagar."""
         self._cache.pop(email, None)

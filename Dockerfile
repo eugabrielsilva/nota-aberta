@@ -34,10 +34,17 @@ RUN mkdir -p /tmp/x /src/native && cd /tmp/x \
 FROM golang:1.27.1@sha256:162be5298a40ed317005c8339c6de4d10d3eef336d66dc8e9259b03ab9d3a6d2 AS danfse
 ARG DANFSE_REPO=https://github.com/ReceitaFederal/calculadora-rtc-gerador-danfse.git
 ARG DANFSE_COMMIT=8d79e6b2f7fad6375340afcb51c85ed370c64a14
+# Sobre o commit oficial vai UM patch nosso (danfse/0001-*.patch, motivo em OPERACAO.md e o texto da issue para a Receita em
+# danfse/ISSUE-receita.md): o "Ambiente Gerador" (ambGer) saía "Homologação" em nota de produção e a linha da Lei 12.741
+# ignorava o pTotTribSN do Simples. `git apply` falha o build se o patch não aplicar; os testes Go (os deles e os do patch)
+# rodam antes do build. Quando a Receita corrigir, troque o DANFSE_COMMIT e apague o patch e o COPY.
 WORKDIR /src
+COPY danfse/0001-ambiente-gerador-e-lei-12741-simples.patch /tmp/danfse.patch
 RUN git init -q . && git remote add origin "$DANFSE_REPO" \
  && git fetch -q --depth 1 origin "$DANFSE_COMMIT" && git checkout -q FETCH_HEAD \
  && test "$(git rev-parse HEAD)" = "$DANFSE_COMMIT" \
+ && git apply --verbose /tmp/danfse.patch \
+ && go test ./... \
  && CGO_ENABLED=0 go build -o /src/danfse-service ./cmd/danfse
 
 FROM eclipse-temurin:21-jre-noble@sha256:0d57a8e90c2bb844c5a8e1b2b71e11eff06dad7edcfd803cd21ed4ae203b2515
@@ -54,7 +61,7 @@ COPY --from=motor /src/native/libsqlitejdbc.so /rtc/native/libsqlitejdbc.so
 COPY --from=motor /src/LICENSE /rtc/LICENSE-receita-federal
 COPY --from=danfse /src/danfse-service /rtc/danfse-service
 WORKDIR /app
-COPY *.py planos.json sistema.json sefaz_nfe.json icp-brasil-raizes.pem ./
+COPY *.py planos.json sistema.json sefaz_nfe.json icp-brasil-raizes.pem icp-brasil-intermediarias.pem ./
 COPY web ./web
 USER 10001
 EXPOSE 8080

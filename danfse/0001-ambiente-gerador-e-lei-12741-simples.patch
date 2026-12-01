@@ -1,0 +1,238 @@
+diff --git a/internal/controller/logging_test.go b/internal/controller/logging_test.go
+index 118d1251ac5072e980a9de018f40ee6ad5439323..df283b4b4f982e341592f111b6281e25563c8f00 100644
+--- a/internal/controller/logging_test.go
++++ b/internal/controller/logging_test.go
+@@ -226,14 +226,16 @@ func TestLogRequests_RedacaoNuncaLogaBodyOuQuery(t *testing.T) {
+ 		return c.String(http.StatusOK, string(body))
+ 	})
+ 
+-	xmlBody := `<NFSe><CNPJ>12345678000199</CNPJ><Numero>557</Numero></NFSe>`
++	// O número da nota leva letras: "557" puro aparecia por acaso nos nanossegundos do
++	// timestamp ou no request_id e o teste falhava em ~1% das execuções.
++	xmlBody := `<NFSe><CNPJ>12345678000199</CNPJ><Numero>NUM557SENSIVEL</Numero></NFSe>`
+ 	req := httptest.NewRequest(http.MethodPost, "/api/danfse?stc=1&chaveAc=muito-secreta", strings.NewReader(xmlBody))
+ 	rec := serve(e, req)
+ 
+ 	if rec.Code != http.StatusOK {
+ 		t.Fatalf("status = %d, esperava 200", rec.Code)
+ 	}
+-	for _, token := range []string{"NFSe", "CNPJ", "12345678000199", "557", "stc=", "muito-secreta"} {
++	for _, token := range []string{"NFSe", "CNPJ", "12345678000199", "NUM557SENSIVEL", "stc=", "muito-secreta"} {
+ 		if strings.Contains(buf.String(), token) {
+ 			t.Fatalf("log vazou token sensível %q: %s", token, buf.String())
+ 		}
+diff --git a/internal/domain/models/models.go b/internal/domain/models/models.go
+index e4c5ba3cbbfae3d6760a44eaefe826127249e224..2c1a875a96f8c58e87e09341d804dbbc2c6eef17 100644
+--- a/internal/domain/models/models.go
++++ b/internal/domain/models/models.go
+@@ -291,8 +291,9 @@ type PisCofins struct {
+ }
+ 
+ type TotTrib struct {
+-	VTotTrib VTotTrib `xml:"vTotTrib"`
+-	PTotTrib PTotTrib `xml:"pTotTrib"`
++	VTotTrib   VTotTrib `xml:"vTotTrib"`
++	PTotTrib   PTotTrib `xml:"pTotTrib"`
++	PTotTribSN float64  `xml:"pTotTribSN"`
+ }
+ 
+ type VTotTrib struct {
+diff --git a/internal/domain/presentation/danfse_format.go b/internal/domain/presentation/danfse_format.go
+index 61eee45de441633b158ca71bd6e0a9b04a54f8ab..194d14082417038be8924e874415fc375177c16e 100644
+--- a/internal/domain/presentation/danfse_format.go
++++ b/internal/domain/presentation/danfse_format.go
+@@ -106,9 +106,11 @@ var (
+ 		2: "NFS-e de ajuste",
+ 	}
+ 
++	// ambGer é o ambiente que GEROU a NFS-e (TSAmbGeradorNFSe em tiposSimples_v1.01.xsd:
++	// "1 - Prefeitura; 2 - Sistema Nacional da NFS-e"), não produção/homologação, que é o tpAmb.
+ 	mapaAmbienteGerador = map[string]string{
+-		"1": "Ambiente de Produção",
+-		"2": "Ambiente de Homologação",
++		"1": "Prefeitura",
++		"2": "Sistema Nacional da NFS-e",
+ 	}
+ 
+ 	mapaTipoAmbiente = map[int]string{
+diff --git a/internal/domain/presentation/danfse_format_test.go b/internal/domain/presentation/danfse_format_test.go
+index 4bd2cc9dcdcefca01f9bb7355901913ef9dc1058..83fb9986b60b94571c980e602dcd1006447f190e 100644
+--- a/internal/domain/presentation/danfse_format_test.go
++++ b/internal/domain/presentation/danfse_format_test.go
+@@ -191,11 +191,12 @@ func TestMapearTipoAmbiente(t *testing.T) {
+ }
+ 
+ func TestMapearAmbienteGerador(t *testing.T) {
+-	if got := MapearAmbienteGerador("1"); got != "Ambiente de Produção" {
+-		t.Fatalf("MapearAmbienteGerador(1): esperado %q, obtido %q", "Ambiente de Produção", got)
++	if got := MapearAmbienteGerador("1"); got != "Prefeitura" {
++		t.Fatalf("MapearAmbienteGerador(1): esperado %q, obtido %q", "Prefeitura", got)
+ 	}
+-	if got := MapearAmbienteGerador("2"); got != "Ambiente de Homologação" {
+-		t.Fatalf("MapearAmbienteGerador(2): esperado %q, obtido %q", "Ambiente de Homologação", got)
++	// ambGer=2 numa nota de produção (tpAmb=1) não pode sair escrito "Homologação".
++	if got := MapearAmbienteGerador("2"); got != "Sistema Nacional da NFS-e" {
++		t.Fatalf("MapearAmbienteGerador(2): esperado %q, obtido %q", "Sistema Nacional da NFS-e", got)
+ 	}
+ 	if got := MapearAmbienteGerador("9"); got != "-" {
+ 		t.Fatalf("MapearAmbienteGerador(9): esperado %q, obtido %q", "-", got)
+diff --git a/internal/service/danfse_presenter_test.go b/internal/service/danfse_presenter_test.go
+index f4f8cbaedd3732a7f6702b29b7b9232ee12dc44e..850ac8c6858bd220fd70ae1d877c2d1228747a94 100644
+--- a/internal/service/danfse_presenter_test.go
++++ b/internal/service/danfse_presenter_test.go
+@@ -246,8 +246,32 @@ func TestApresentadorDanfse_DadosCabecalho(t *testing.T) {
+ 	if documento.Cabecalho.UF != "SP" {
+ 		t.Fatalf("header uf: esperado %q, obteve %q", "SP", documento.Cabecalho.UF)
+ 	}
+-	if documento.Cabecalho.AmbienteGerador != "Ambiente de Produção" {
+-		t.Fatalf("header ambienteGerador: esperado %q, obteve %q", "Ambiente de Produção", documento.Cabecalho.AmbienteGerador)
++	if documento.Cabecalho.AmbienteGerador != "Prefeitura" {
++		t.Fatalf("header ambienteGerador: esperado %q, obteve %q", "Prefeitura", documento.Cabecalho.AmbienteGerador)
++	}
++	if documento.Cabecalho.TipoAmbiente != "Produção" {
++		t.Fatalf("header tipoAmbiente: esperado %q, obteve %q", "Produção", documento.Cabecalho.TipoAmbiente)
++	}
++}
++
++// Nota de produção (tpAmb=1) gerada pelo Sistema Nacional (ambGer=2): o cabeçalho
++// não pode dizer "Homologação" numa nota com valor fiscal.
++func TestApresentadorDanfse_NotaDeProducaoDoSistemaNacionalNaoDizHomologacao(t *testing.T) {
++	p := NovoServicoApresentacaoDanfse()
++	nota := models.NFSe{
++		InfNFSe: models.InfNFSe{
++			AmbGer: "2",
++			DPS: models.DPS{
++				InfDPS: models.InfDPS{
++					TpAmb: 1,
++				},
++			},
++		},
++	}
++	documento := p.Apresentar(nota)
++
++	if documento.Cabecalho.AmbienteGerador != "Sistema Nacional da NFS-e" {
++		t.Fatalf("header ambienteGerador: esperado %q, obteve %q", "Sistema Nacional da NFS-e", documento.Cabecalho.AmbienteGerador)
+ 	}
+ 	if documento.Cabecalho.TipoAmbiente != "Produção" {
+ 		t.Fatalf("header tipoAmbiente: esperado %q, obteve %q", "Produção", documento.Cabecalho.TipoAmbiente)
+diff --git a/internal/service/danfse_tax_totals.go b/internal/service/danfse_tax_totals.go
+index 07da59090788a081a09d350e31b58f5dce807704..e2b6f69280e63dd66d30755aca9c81cb7708f852 100644
+--- a/internal/service/danfse_tax_totals.go
++++ b/internal/service/danfse_tax_totals.go
+@@ -4,12 +4,14 @@ import (
+ 	"danfse-service/internal/domain/models"
+ 	"danfse-service/internal/domain/presentation"
+ 	"fmt"
++	"math"
+ )
+ 
+ // montarLinhaTotaisTributos gera a linha fixa de totais aproximados de tributos
+ // conforme Lei nº 12.741/2012. A prioridade é: qualquer total monetário positivo
+ // => saída monetária; caso contrário, qualquer percentual positivo => saída
+-// percentual; caso contrário, três hífens.
++// percentual; caso contrário, o percentual do Simples Nacional (pTotTribSN)
++// aplicado ao valor do serviço; caso contrário, zeros.
+ func montarLinhaTotaisTributos(nota *models.NFSe) string {
+ 	totaisTributos := nota.InfNFSe.DPS.InfDPS.Valores.Trib.TotTrib
+ 
+@@ -39,5 +41,18 @@ func montarLinhaTotaisTributos(nota *models.NFSe) string {
+ 		)
+ 	}
+ 
++	// ME/EPP do Simples Nacional informa só pTotTribSN (escolha do grupo totTrib no
++	// leiaute); sem isto a linha saía com R$ 0,00 mesmo com o percentual na nota.
++	percentualSimples := totaisTributos.PTotTribSN
++	if percentualSimples > 0 {
++		valorServico := nota.InfNFSe.DPS.InfDPS.Valores.VServPrest.VServ
++		valorSimples := math.Round(valorServico*percentualSimples) / 100
++		return fmt.Sprintf(
++			"Totais aproximados dos Tributos cfe. Lei nº 12.741/2012: %s (%s, Simples Nacional)",
++			presentation.FormatarMoeda(valorSimples),
++			presentation.FormatarPercentual(percentualSimples),
++		)
++	}
++
+ 	return "Totais aproximados dos Tributos cfe. Lei nº 12.741/2012: Federais: R$ 0,00; Estaduais: R$ 0,00; Municipais: R$ 0,00;"
+ }
+diff --git a/internal/service/danfse_tax_totals_test.go b/internal/service/danfse_tax_totals_test.go
+index 445d75c4d38aab216c922d98d64b56cffa7a910e..46c877013933e8f429cf81f0769fdbb4abb5a324 100644
+--- a/internal/service/danfse_tax_totals_test.go
++++ b/internal/service/danfse_tax_totals_test.go
+@@ -2,9 +2,77 @@ package service
+ 
+ import (
+ 	"danfse-service/internal/domain/models"
++	"encoding/xml"
+ 	"testing"
+ )
+ 
++// ME/EPP do Simples Nacional informa só pTotTribSN; a linha não pode sair com R$ 0,00.
++// Caso medido: NFS-e de produção com vServ=450.00 e pTotTribSN=6.00.
++func TestMontarLinhaTotaisTributos_SimplesNacionalNaoSaiZerado(t *testing.T) {
++	nota := &models.NFSe{
++		InfNFSe: models.InfNFSe{
++			DPS: models.DPS{
++				InfDPS: models.InfDPS{
++					Valores: models.ValoresDPS{
++						VServPrest: models.VServPrest{VServ: 450.00},
++						Trib: models.Trib{
++							TotTrib: models.TotTrib{PTotTribSN: 6.00},
++						},
++					},
++				},
++			},
++		},
++	}
++
++	got := montarLinhaTotaisTributos(nota)
++	want := "Totais aproximados dos Tributos cfe. Lei nº 12.741/2012: R$ 27,00 (6,00%, Simples Nacional)"
++	if got != want {
++		t.Fatalf("simples: esperado %q, obtido %q", want, got)
++	}
++}
++
++func TestMontarLinhaTotaisTributos_SimplesNacionalArredondaCentavo(t *testing.T) {
++	nota := &models.NFSe{
++		InfNFSe: models.InfNFSe{
++			DPS: models.DPS{
++				InfDPS: models.InfDPS{
++					Valores: models.ValoresDPS{
++						VServPrest: models.VServPrest{VServ: 12345.67},
++						Trib: models.Trib{
++							TotTrib: models.TotTrib{PTotTribSN: 4.50},
++						},
++					},
++				},
++			},
++		},
++	}
++
++	got := montarLinhaTotaisTributos(nota)
++	want := "Totais aproximados dos Tributos cfe. Lei nº 12.741/2012: R$ 555,56 (4,50%, Simples Nacional)"
++	if got != want {
++		t.Fatalf("simples arredondado: esperado %q, obtido %q", want, got)
++	}
++}
++
++// O modelo precisa ler pTotTribSN do XML: sem o campo, o percentual se perdia no Unmarshal.
++func TestMontarLinhaTotaisTributos_SimplesNacionalLidoDoXML(t *testing.T) {
++	dados := []byte(`<NFSe versao="1.01"><infNFSe Id="NFS1"><ambGer>2</ambGer><DPS><infDPS Id="DPS1">` +
++		`<valores><vServPrest><vServ>450.00</vServ></vServPrest>` +
++		`<trib><totTrib><pTotTribSN>6.00</pTotTribSN></totTrib></trib></valores>` +
++		`</infDPS></DPS></infNFSe></NFSe>`)
++	var nota models.NFSe
++	if err := xml.Unmarshal(dados, &nota); err != nil {
++		t.Fatalf("unmarshal: %v", err)
++	}
++	if nota.InfNFSe.DPS.InfDPS.Valores.Trib.TotTrib.PTotTribSN != 6.00 {
++		t.Fatalf("pTotTribSN não foi lido do XML: %v", nota.InfNFSe.DPS.InfDPS.Valores.Trib.TotTrib.PTotTribSN)
++	}
++	want := "Totais aproximados dos Tributos cfe. Lei nº 12.741/2012: R$ 27,00 (6,00%, Simples Nacional)"
++	if got := montarLinhaTotaisTributos(&nota); got != want {
++		t.Fatalf("xml: esperado %q, obtido %q", want, got)
++	}
++}
++
+ func TestMontarLinhaTotaisTributos_Monetario(t *testing.T) {
+ 	nota := &models.NFSe{
+ 		InfNFSe: models.InfNFSe{

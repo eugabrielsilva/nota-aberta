@@ -6,3 +6,5 @@ cryptography==50.0.1
 brazilfiscalreport==1.4.0
 fpdf2==2.9.0
 pillow==13.0.0
+# James Contador (contador.py): o SDK oficial da Anthropic; sem ANTHROPIC_API_KEY no pod ele nem é carregado.
+anthropic==2.14.0

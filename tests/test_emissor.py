@@ -144,6 +144,76 @@ def test_e0014_de_nota_alheia_pula_o_numero_e_emite(amb):
     assert n["status"] == "emitida" and n["numero"] == 2 and len(SefinFalsa.enviadas) == 2
 
 
+def _dps_enviada(i=-1):
+    import re
+    x = SefinFalsa.enviadas[i]
+    return re.search(r"<serie>(\d+)</serie><nDPS>(\d+)</nDPS>", x).groups(), re.search(r'Id="(DPS\d+)"', x).group(1)
+
+
+def test_serie_e_numero_da_dps_informados_vao_no_xml_e_no_id_da_dps(amb):
+    # Diego (01/12): quem migra de outro emissor precisa continuar a numeração dele pela API.
+    SefinFalsa.roteiro = [ok()]
+    n = _emitir(amb, PEDIDO | {"serie": "2", "numero": 150})
+    (serie, ndps), id_dps = _dps_enviada()
+    assert (serie, ndps) == ("00002", "150") and id_dps.endswith("00002" + "150".zfill(15))
+    assert n["serie"] == "2" and n["numero"] == 150
+
+
+def test_sem_serie_e_sem_numero_nada_muda_serie_1_e_numero_automatico(amb):
+    SefinFalsa.roteiro = [ok(), ok("2" * 50)]
+    a, b = _emitir(amb), _emitir(amb, PEDIDO | {"ref": "x"})
+    assert (a["serie"], a["numero"], b["serie"], b["numero"]) == ("1", 1, "1", 2)
+
+
+def test_numero_escolhido_empurra_o_contador_da_serie_para_o_automatico_nao_bater_nele(amb):
+    SefinFalsa.roteiro = [ok(), ok("2" * 50)]
+    _emitir(amb, PEDIDO | {"numero": 500})
+    seguinte = _emitir(amb, PEDIDO | {"ref": "auto"})
+    assert seguinte["numero"] == 501 and seguinte["serie"] == "1"
+
+
+def test_cada_serie_tem_o_seu_contador_e_a_serie_2_nao_gasta_a_numeracao_da_1(amb):
+    SefinFalsa.roteiro = [ok(), ok("2" * 50), ok("3" * 50)]
+    s1 = _emitir(amb)
+    s2a = _emitir(amb, PEDIDO | {"ref": "a", "serie": 2})
+    s2b = _emitir(amb, PEDIDO | {"ref": "b", "serie": "00002"})
+    assert (s1["serie"], s1["numero"]) == ("1", 1)
+    assert (s2a["serie"], s2a["numero"], s2b["serie"], s2b["numero"]) == ("2", 1, "2", 2)
+
+
+def test_numero_ja_usado_na_serie_e_recusado_sem_pular_para_outro_numero(amb):
+    dup = sefin.Resposta(True, 400, {"erros": [{"Codigo": "E0014", "Descricao": "DPS já existe"}]})
+    SefinFalsa.roteiro = [dup]
+    n = _emitir(amb, PEDIDO | {"valor": "10.00", "numero": 77})  # a nota "achada" teria 1500.00: não é esta
+    assert n["status"] == "recusada" and n["numero"] == 77 and len(SefinFalsa.enviadas) == 1
+    assert n["erros"][0]["codigo"] == "E0014" and "outro número" in n["erros"][0]["dica"]
+    assert amb[0].empresa(amb[2], amb[3])["notas_no_mes"] == 0  # recusada devolve a cota
+
+
+@pytest.mark.parametrize("campo,valor,codigo", [("serie", "123456", "serie_invalida"), ("serie", "A", "serie_invalida"),
+                                                 ("numero", 0, "numero_invalido"), ("numero", "12x", "numero_invalido"),
+                                                 ("numero", True, "numero_invalido"), ("numero", 10**15, "numero_invalido")])
+def test_serie_ou_numero_invalido_e_422_antes_de_gastar_cota_e_de_falar_com_o_governo(amb, campo, valor, codigo):
+    with pytest.raises(contas.Erro) as e:
+        _emitir(amb, PEDIDO | {campo: valor})
+    assert e.value.status == 422 and e.value.codigo == codigo and SefinFalsa.enviadas == []
+    assert amb[0].empresa(amb[2], amb[3])["notas_no_mes"] == 0
+
+
+def test_conferir_monta_a_dps_com_a_serie_e_o_numero_pedidos(amb):
+    _, em, u, e = amb
+    assert em.conferir(u, e, PEDIDO | {"serie": "3", "numero": 9})["pronto"] is True
+    assert em.conferir(u, e, PEDIDO | {"serie": "999999"})["faltando"][0]["campo"] == "serie_invalida"
+
+
+def test_retentativa_da_nota_recusada_com_outro_numero_usa_o_novo(amb):
+    SefinFalsa.roteiro = [sefin.Resposta(True, 400, {"erros": [{"Codigo": "E0312", "Descricao": "x"}]}), ok()]
+    a = _emitir(amb, PEDIDO | {"ref": "r", "numero": 10})
+    assert a["status"] == "recusada" and a["numero"] == 10
+    b = _emitir(amb, PEDIDO | {"ref": "r", "numero": 11})
+    assert b["status"] == "emitida" and b["numero"] == 11 and _dps_enviada()[0] == ("00001", "11")
+
+
 def test_cota_esgotada_recusa_sem_chamar_o_governo(amb):
     SefinFalsa.roteiro = [ok()]
     _emitir(amb, limite=1)
@@ -174,7 +244,7 @@ def test_erro_sem_lista_vira_codigo_http_legivel():
 
 @pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="memfd só no Linux")
 def test_tls_mutuo_apresenta_o_certificado_do_cliente_sem_gravar_a_chave_em_disco(tmp_path):
-    pfx = fazer_pfx()
+    pfx = fazer_pfx(autoassinado=True)  # o servidor de teste confia no próprio certificado do cliente
     chave, cert, _ = pkcs12.load_key_and_certificates(pfx, SENHA.encode())
     # o servidor usa o mesmo par (autoassinado) como identidade e como CA do cliente
     pem_srv = tmp_path / "srv.pem"
@@ -521,7 +591,62 @@ def test_e0116_aponta_dados_fiscais_e_no_teste_sugere_emitir_com_valor_fiscal():
     teste = emissor.explicar({"codigo": "E0116", "mensagem": "A IM deve ser informada"}, False)["dica"]
     prod = emissor.explicar({"codigo": "E0116", "mensagem": "A IM deve ser informada"}, True)["dica"]
     assert "Dados fiscais" in teste and "TESTE" in teste and "CNC" in prod
+    # Regra oficial: E0116 com IM enviada = cadastro EXISTE com outra IM (sem cadastro seria E0120).
+    assert "sem o seu cadastro" not in teste and "diferente" in teste and "Indicador Municipal" in teste
 
 
 def test_e0120_manda_apagar_a_inscricao_municipal():
     assert "Apague" in emissor.explicar({"codigo": "E0120", "mensagem": "x"}, True)["dica"]
+
+
+def test_dps_assinada_fica_guardada_igual_a_enviada_tambem_na_recusada(amb):
+    # Rony (22/11): "a tag prest/IM estava no XML efetivamente transmitido?". Sem guardar, não havia como provar.
+    c, em, u, e = amb
+    c.editar_empresa(u, e, {"inscricao_municipal": "59382805"})
+    SefinFalsa.roteiro = [sefin.Resposta(True, 400, {"erros": [{"Codigo": "E0116", "Descricao": "A IM deve ser informada"}]})]
+    n = _emitir(amb)
+    guardada = em.nota_por_id(n["id"])["dps_xml"]
+    assert n["status"] == "recusada" and n["dps_enviada"] is True
+    assert guardada == SefinFalsa.enviadas[0] and "<IM>59382805</IM>" in guardada
+
+
+# Simples híbrido (Beto, 27/11): ME/EPP que recolhe CBS e IBS por fora do Simples precisa ver os dois em toda nota.
+def _hibrido(amb):
+    c, _, u, e = amb
+    c.editar_empresa(u, e, {"ibscbs_regular": True})
+
+
+def test_simples_hibrido_sem_nbs_e_recusado_antes_de_gastar_cota_e_de_falar_com_o_governo(amb):
+    _hibrido(amb)
+    with pytest.raises(contas.Erro) as e:
+        _emitir(amb)
+    assert e.value.codigo == "ibscbs_obrigatorio" and SefinFalsa.enviadas == []
+    assert amb[0].empresa(amb[2], amb[3])["notas_no_mes"] == 0
+
+
+def test_simples_hibrido_nao_desliga_o_grupo_ibscbs(amb):
+    _hibrido(amb)
+    amb[1].classificar = lambda *a: pytest.fail("não devia classificar")
+    with pytest.raises(contas.Erro) as e:
+        _emitir(amb, PEDIDO | {"nbs": "115021000", "ibscbs": False})
+    assert e.value.codigo == "ibscbs_obrigatorio" and SefinFalsa.enviadas == []
+
+
+def test_simples_hibrido_com_nbs_sai_com_o_grupo_ibscbs(amb):
+    _hibrido(amb)
+    amb[1].classificar = lambda nbs, data, escolha: CLASSE
+    SefinFalsa.roteiro = [ok()]
+    _emitir(amb, PEDIDO | {"nbs": "115021000"})
+    assert "<IBSCBS>" in SefinFalsa.enviadas[0]
+
+
+def test_conferir_do_simples_hibrido_aponta_o_nbs_que_falta(amb):
+    _hibrido(amb)
+    _, em, u, e = amb
+    r = em.conferir(u, e, PEDIDO)
+    assert not r["pronto"] and "nbs" in [x["campo"] for x in r["faltando"]]
+
+
+def test_nota_mostra_percentual_de_cbs_e_ibs_que_a_sefin_calculou():
+    t = emissor.tributos_da_nota(NFSE_RTC)
+    assert (t["cbs"], t["aliquota_cbs"], t["ibs"], t["aliquota_ibs_uf"], t["aliquota_ibs_mun"]) == ("0.85", "0.90", "0.09", "0.10", "0.00")
